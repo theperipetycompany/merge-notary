@@ -19,10 +19,9 @@
       "head_sampling_rate": 0.05
     }
   },
+  // Scheduled crons disabled during Path A pause (zero dead Worker/D1 overhead)
   "triggers": {
-    // Every 6 hours & daily 03:00 UTC: prune expired rate_limits / webhook_deliveries / admin_sessions,
-    // verify D1 liveness, Ed25519 signing, HTTP 422 payload firewall, and transparency log hash chain.
-    "crons": ["0 */6 * * *", "0 3 * * *"]
+    "crons": []
   },
   "d1_databases": [
     {
@@ -41,14 +40,10 @@
   "vars": {
     "APP_BASE_URL": "https://mergenotary.dev",
     "PERSEUS_ADMIN_URL": "https://theperipetycompany.com/perseus",
-    "GITHUB_APP_INSTALL_URL": "https://github.com/apps/mergenotary/installations/new",
     "ED25519_KEY_ID": "mergenotary-v1",
     "SECURITY_TXT_EXPIRES": "2027-11-30T00:00:00Z",
-    "TSA_URL": "https://freetsa.org/tsr",
     "RATE_LIMIT_MAX_PER_MIN": "60",
     "MAX_PAYLOAD_BYTES": "1048576",
-    "PUBLIC_SHOWCASE_ORG_SLUG": "acme-ai-eng",
-    "POLAR_STARTER_CHECKOUT_URL": "https://buy.polar.sh/polar_cl_djgJTG6LiqBMF4DIxgjnQKlXeelUgIW0NxzG63sWHVm",
-    "POLAR_GROWTH_CHECKOUT_URL": "https://buy.polar.sh/polar_cl_1mg2uQ892EoSE7831zZDHBGEktzPuFw7TYobN37qBet"
+    "PUBLIC_SHOWCASE_ORG_SLUG": ""
   }
 }

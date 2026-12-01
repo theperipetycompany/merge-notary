@@ -4,8 +4,7 @@
  * SECURITY INVARIANTS:
  * - Zero-Code / Zero-Secret HTTP 422 Payload Firewall on ALL ingestion/evaluation routes.
  * - Strict tenant isolation (`auth.orgId` / `auth.orgSlug`) -> HTTP 403 on cross-tenant access.
- * - Plan enforcement: Free (1 repo, 30d), Starter ($49/mo, 10 repos, 1yr, SOC 2 binder),
- *   Growth ($199/mo, unlimited repos, 7yr, ISO 42001/HIPAA/DORA + Vanta/Drata sync).
+ * - Plan enforcement: Free OSS (CLI & Action); paid cloud tiers currently paused.
  */
 
 import {
@@ -489,7 +488,7 @@ export async function handleOrgEvidenceBinder(
 
   const report = await buildOrgAuditReportFromLog(env, org, repoFilter);
   const frameworks: ComplianceFrameworkId[] = plan.extendedFrameworks
-    ? ['SOC2_CC8_1', 'ISO27001_A_8_32', 'ISO42001', 'HIPAA', 'DORA']
+    ? ['SOC2_CC8_1', 'ISO27001_A_8_32', 'ISO42001', 'DORA']
     : ['SOC2_CC8_1'];
 
   const binder = await buildEvidenceBinderPackage({
@@ -560,7 +559,7 @@ export async function handleOrgComplianceIntegration(
     binderId: `bnd_${org.slug}_sync`,
     orgId: org.id,
     report,
-    frameworks: ['SOC2_CC8_1', 'ISO27001_A_8_32', 'ISO42001', 'HIPAA', 'DORA'],
+    frameworks: ['SOC2_CC8_1', 'ISO27001_A_8_32', 'ISO42001', 'DORA'],
     privateKeyJwk: signing.privateKeyJwk,
     keyId: signing.keyId,
   });

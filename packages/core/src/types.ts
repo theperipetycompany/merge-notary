@@ -37,7 +37,6 @@ export type ComplianceFrameworkId =
   | 'SOC2_CC8_1'
   | 'ISO27001_A_8_32'
   | 'ISO42001'
-  | 'HIPAA'
   | 'DORA';
 
 export interface PlanLimit {

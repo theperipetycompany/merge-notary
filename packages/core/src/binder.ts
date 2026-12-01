@@ -1,6 +1,6 @@
 /**
  * RFC-8785 SHA-256 Deterministic Random-Sampling Auditor Evidence Binder,
- * Multi-Framework Compliance Mapper (SOC 2 CC8.1, ISO 27001 A.8.32, ISO 42001, HIPAA, DORA),
+ * Multi-Framework Compliance Mapper (SOC 2 CC8.1, ISO 27001 A.8.32, ISO 42001, DORA),
  * Vanta Custom Test & Drata Custom Evidence Exporters, and XSS-Safe SVG Trust Badge.
  *
  * Inherits Perseus `Change Guard` evidence binder DNA.
@@ -107,11 +107,6 @@ const COMPLIANCE_CONTROL_SPECS: readonly FrameworkControlSpec[] = [
     framework: 'ISO42001',
     controlId: 'A.9.3',
     controlName: 'AI System Lifecycle Human Oversight & Responsible Use Attribution',
-  },
-  {
-    framework: 'HIPAA',
-    controlId: '164.312(c)',
-    controlName: 'Integrity & Change Authorization Controls Over ePHI Processing Systems',
   },
   {
     framework: 'DORA',

@@ -1095,7 +1095,6 @@ async function handleBinder(parsed: ParsedArgs, io: CliIo, format: 'json' | 'ter
     soc2: 'SOC2_CC8_1',
     iso27001: 'ISO27001_A_8_32',
     iso42001: 'ISO42001',
-    hipaa: 'HIPAA',
     dora: 'DORA',
   };
   const frameworks = frameworkRaw

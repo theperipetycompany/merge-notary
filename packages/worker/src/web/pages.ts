@@ -2,10 +2,10 @@
  * Self-contained, CSP-hardened HTML pages for MergeNotary (`mergenotary.dev`).
  */
 
-import { escapeHtml, safeJsonForScript, safeUrl } from '../security.ts';
+import { escapeHtml, safeJsonForScript } from '../security.ts';
 import type { OrgRow, TransparencyLogRow, WorkerEnv } from '../types.ts';
 
-function renderShell(title: string, bodyHtml: string, showcaseSlug?: string, scriptHtml = ''): string {
+function renderShell(title: string, bodyHtml: string, _showcaseSlug?: string, scriptHtml = ''): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -21,9 +21,11 @@ function renderShell(title: string, bodyHtml: string, showcaseSlug?: string, scr
   a { color: #38bdf8; text-decoration: none; }
   a:hover { text-decoration: underline; }
   main { max-width: 1080px; margin: 28px auto; padding: 0 20px 64px; }
+  footer { max-width: 1080px; margin: 0 auto 40px; padding: 16px 20px; border-top: 1px solid #1e293b; color: #94a3b8; font-size: 12px; }
   .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 22px; margin-bottom: 20px; }
   .badge { display: inline-block; font-size: 12px; padding: 3px 10px; border-radius: 999px; background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
   .badge-emerald { background: #064e3b; color: #6ee7b7; border-color: #059669; }
+  .badge-amber { background: #78350f; color: #fde68a; border-color: #d97706; }
   .badge-red { background: #7f1d1d; color: #fca5a5; border-color: #dc2626; }
   .btn { display: inline-block; padding: 9px 15px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-weight: 600; cursor: pointer; font-size: 14px; }
   .btn-primary { background: #6366f1; border-color: #818cf8; color: #fff; }
@@ -39,17 +41,21 @@ function renderShell(title: string, bodyHtml: string, showcaseSlug?: string, scr
 </head>
 <body>
 <header>
-  <div><strong><a href="/" style="color:#f8fafc;font-size:18px;">MergeNotary</a></strong> <span class="badge">AI-PR SoD + External Notary</span></div>
+  <div><strong><a href="/" style="color:#f8fafc;font-size:18px;">MergeNotary</a></strong> <span class="badge badge-amber">Paused — Open-Source CLI Only</span></div>
   <nav>
     <a href="/">Playground</a>
-    <a href="/docs">Docs &amp; Recipes</a>
+    <a href="/docs">Docs</a>
     <a href="/security">Zero-Code Security</a>
     <a href="/llms.txt">llms.txt</a>
     <a href="/.well-known/jwks.json">JWKS</a>
-    ${showcaseSlug ? `<a href="/trust/${escapeHtml(showcaseSlug)}">Live Trust Portal</a>` : ''}
   </nav>
 </header>
 <main>${bodyHtml}</main>
+<footer>
+  <p style="margin:0;">
+    <strong>Non-Notary Disclaimer:</strong> MergeNotary is an open-source software utility published by <strong>The Peripety Company, LLC (a Maine limited liability company)</strong>. Neither MergeNotary nor The Peripety Company, LLC is a commissioned Notary Public, governmental authority, Qualified Trust Service Provider, or legal/compliance advisor. Paid hosted cloud plans and hosted retention SLAs are currently suspended; the MIT-licensed CLI and GitHub Action are provided "AS IS" without warranty.
+  </p>
+</footer>
 ${scriptHtml}
 </body>
 </html>`;
@@ -125,31 +131,23 @@ const PRESETS = [
   },
 ] as const;
 
-export function renderLandingHtml(env: WorkerEnv, nonce: string): string {
-  const showcaseSlug = (env.PUBLIC_SHOWCASE_ORG_SLUG ?? '').trim().toLowerCase();
+export function renderLandingHtml(_env: WorkerEnv, nonce: string): string {
   const presetBtns = PRESETS.map(
     (p, idx) => `<button type="button" class="btn" data-preset="${idx}">${escapeHtml(p.label)}</button>`,
   ).join(' ');
 
-  const starterUrl = env.POLAR_STARTER_CHECKOUT_URL && !env.POLAR_STARTER_CHECKOUT_URL.includes('placeholder-')
-    ? safeUrl(env.POLAR_STARTER_CHECKOUT_URL, '/#pricing')
-    : '/#pricing';
-  const growthUrl = env.POLAR_GROWTH_CHECKOUT_URL && !env.POLAR_GROWTH_CHECKOUT_URL.includes('placeholder-')
-    ? safeUrl(env.POLAR_GROWTH_CHECKOUT_URL, '/#pricing')
-    : '/#pricing';
-
   const body = `
 <section class="card" style="background:linear-gradient(135deg,#0f172a 0%,#111827 100%);">
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+    <span class="badge badge-amber">Paused — Open-Source CLI Only (Paid Cloud Suspended)</span>
     <span class="badge badge-emerald">Zero Source Code / Zero Prompts (HTTP 422 Firewall)</span>
-    <span class="badge">Ed25519 + RFC-3161 Transparency Log</span>
     <span class="badge">SOC 2 CC8.1 · ISO 27001 A.8.32 · ISO 42001</span>
   </div>
-  <h1 style="margin:0 0 10px 0;">Stop AI-PR Self-Approval Violations Before Your SOC 2 Auditor Finds Them.</h1>
+  <h1 style="margin:0 0 10px 0;">AI-PR Segregation-of-Duties Auditing (Open-Source CLI &amp; GitHub Action)</h1>
   <p class="muted" style="max-width:780px;">
-    When a human triggers <code>claude-code-action[bot]</code>, <code>codex-action[bot]</code>, or Copilot to open a PR and then approves it themselves, GitHub Branch Protection reports <strong>PASS</strong> (<code>approver != bot</code>). MergeNotary correlates the real trigger actor, blocks self-approval loops, separates local/external agent session digests, and seals tamper-evident Ed25519 + RFC-3161 proofs outside GitHub.
+    When a human triggers <code>claude-code-action[bot]</code>, <code>codex-action[bot]</code>, or another automation bot to open a PR and approves it themselves, standard branch protection only checks <code>approver != bot</code>. MergeNotary is an open-source software tool from <strong>The Peripety Company, LLC (a Maine limited liability company)</strong> that inspects GitHub workflow trigger actors, reviews, and local signed session digests to detect self-approval loops and export Ed25519-signed RFC-8785 evidence artifacts locally.
   </p>
-  <pre><code># Zero-auth 90-day audit using existing GITHUB_TOKEN or gh auth (no signup required)
+  <pre><code># Zero-auth 90-day local audit using existing GITHUB_TOKEN or gh auth (MIT OSS CLI)
 npx @mergenotary/cli audit . --json
 npx @mergenotary/cli audit --demo --json</code></pre>
 </section>
@@ -166,23 +164,14 @@ npx @mergenotary/cli audit --demo --json</code></pre>
 </section>
 
 <section id="pricing" class="card">
-  <h2 style="margin-top:0;">Transparent Polar.sh Pricing (&gt;95% Margin on CF Workers + D1 + R2)</h2>
-  <div class="grid">
-    <div class="card" style="margin:0;">
-      <h3>Free OSS — $0/mo</h3>
-      <p class="muted">MIT CLI &amp; GitHub Action + 1 monitored repo with 30-day external transparency log witness.</p>
-      <code>npx @mergenotary/cli audit . --json</code>
-    </div>
-    <div class="card" style="margin:0;">
-      <h3>Starter — $49/mo</h3>
-      <p class="muted">10 repositories, 1-year append-only Ed25519 + RFC-3161 log, SOC 2 CC8.1 RFC-8785 auditor binder.</p>
-      <a class="btn btn-primary" href="${escapeHtml(starterUrl)}" rel="noopener noreferrer">Start Starter ($49/mo)</a>
-    </div>
-    <div class="card" style="margin:0;">
-      <h3>Growth — $199/mo</h3>
-      <p class="muted">Unlimited repositories, 7-year retention, ISO 42001 / HIPAA / DORA + Vanta &amp; Drata Custom Test/Evidence sync.</p>
-      <a class="btn btn-primary" href="${escapeHtml(growthUrl)}" rel="noopener noreferrer">Start Growth ($199/mo)</a>
-    </div>
+  <h2 style="margin-top:0;">Status: Paused — Open-Source CLI Only (Paid Cloud Suspended)</h2>
+  <p class="muted">
+    Hosted paid subscriptions, cloud retention plans, and commercial checkout are currently <strong>paused and unavailable</strong>. No payments are accepted on this site.
+  </p>
+  <div class="card" style="margin:0;">
+    <h3>Open-Source MIT CLI &amp; GitHub Action — Free</h3>
+    <p class="muted">Run local 90-day AI-PR Segregation-of-Duties audits, local commit hooks, and offline Ed25519 receipt verification with zero external SaaS dependency.</p>
+    <code>npx @mergenotary/cli audit . --json</code>
   </div>
 </section>`;
 
@@ -212,18 +201,18 @@ document.getElementById('eval-btn').addEventListener('click', async () => {
 });
 </script>`;
 
-  return renderShell('MergeNotary — AI-PR Segregation of Duties & External Notary', body, showcaseSlug, script);
+  return renderShell('MergeNotary — Open-Source AI-PR Segregation-of-Duties CLI', body, undefined, script);
 }
 
-export function renderDocsHtml(showcaseSlug?: string): string {
+export function renderDocsHtml(_showcaseSlug?: string): string {
   const body = `
 <section class="card">
   <h1>MergeNotary Documentation</h1>
-  <p class="muted">Dual attribution engine, zero-auth CLI, GitHub Marketplace Action, zero-code commit hooks, and Vanta/Drata compliance binders.</p>
+  <p class="muted"><strong>Paused — Open-Source CLI Only (Paid Cloud Suspended).</strong> Dual attribution engine, zero-auth MIT CLI, GitHub Action, and zero-code commit hooks.</p>
   <h2 id="attribution">1. Zero-Auth 90-Day Repository Audit &amp; Dual Attribution</h2>
   <pre><code>npx @mergenotary/cli audit . --json</code></pre>
   <p class="muted">Separates <code>deterministic_github_bot</code> attribution (workflow <code>triggering_actor</code>, issue assignments, bot-mention comments) from <code>external_or_local_agent</code> session digests.</p>
-  <h2 id="sod-rules">2. GitHub Marketplace Action &amp; SoD Rules (MN-SOD-001..006)</h2>
+  <h2 id="sod-rules">2. GitHub Action &amp; SoD Rules (MN-SOD-001..006)</h2>
   <pre><code>uses: theperipetycompany/merge-notary-action@v1
 with:
   github-token: \${{ secrets.GITHUB_TOKEN }}
@@ -237,23 +226,24 @@ with:
   <p class="muted">Emits signed <code>mergenotary.session-digest.v1</code> JSON files containing only <code>operatorId</code>, <code>model</code>, <code>promptSha256</code>, and <code>diffSha256</code>.</p>
   <h2 id="verification">4. Offline Verification</h2>
   <pre><code>npx @mergenotary/cli verify receipt.json --jwks https://mergenotary.dev/.well-known/jwks.json --json</code></pre>
-  <h2 id="pricing">5. GitHub App &amp; Plans</h2>
-  <p class="muted">Install the read-only <a href="https://github.com/apps/mergenotary/installations/new" rel="noopener noreferrer">MergeNotary GitHub App</a> or view <a href="/#pricing">Polar.sh plans</a> (Free OSS \$0 · Starter \$49/mo · Growth \$199/mo).</p>
+  <h2 id="pricing">5. Availability</h2>
+  <p class="muted">Paid hosted plans are suspended. The MIT-licensed CLI and GitHub Action remain publicly available on GitHub and npm.</p>
 </section>`;
-  return renderShell('MergeNotary Docs', body, showcaseSlug);
+  return renderShell('MergeNotary Docs', body);
 }
 
-export function renderSecurityHtml(showcaseSlug?: string): string {
+export function renderSecurityHtml(_showcaseSlug?: string): string {
   const body = `
 <section class="card">
   <h1>Zero-Code &amp; Zero-Secret Security Architecture</h1>
   <ul>
-    <li><strong>HTTP 422 Payload Firewall:</strong> Hosted endpoints reject source code, unified git diffs, raw prompts, raw PR/issue bodies, raw credentials, and plaintext emails before any persistence.</li>
-    <li><strong>Append-Only Transparency Log:</strong> D1 SQL triggers + hash chaining + R2 immutable receipt blobs + Ed25519 + RFC-3161 TSA timestamps.</li>
-    <li><strong>Public Verification:</strong> Auditors verify every receipt offline using <code>GET /.well-known/jwks.json</code> and RFC-8785 canonical JSON SHA-256.</li>
+    <li><strong>HTTP 422 Payload Firewall:</strong> Preview and API endpoints reject source code, unified git diffs, raw prompts, raw PR/issue bodies, raw credentials, and plaintext emails before processing.</li>
+    <li><strong>Hash-Chained Receipts:</strong> Local and open-source evidence artifacts use RFC-8785 canonical JSON SHA-256 digests and Ed25519 signatures.</li>
+    <li><strong>Public Verification:</strong> Verify Ed25519 signatures offline using <code>GET /.well-known/jwks.json</code> and RFC-8785 canonical JSON SHA-256.</li>
+    <li><strong>Non-Notary Notice:</strong> MergeNotary is an open-source software utility by The Peripety Company, LLC (a Maine limited liability company), not a commissioned Notary Public or legal authority. Paid cloud services and hosted retention are suspended.</li>
   </ul>
 </section>`;
-  return renderShell('MergeNotary Security', body, showcaseSlug);
+  return renderShell('MergeNotary Security', body);
 }
 
 export function renderTrustPortalHtml(params: {
