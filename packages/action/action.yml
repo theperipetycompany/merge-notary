@@ -1,5 +1,5 @@
 name: 'MergeNotary AI-PR SoD Gate & Cryptographic Notary'
-description: 'Catch AI-PR self-approval loopholes (claude-code-action, codex-action, Copilot) and notarize SoD evidence with Ed25519 + RFC-3161.'
+description: 'Catch AI-PR self-approval loopholes (Claude Code, Codex, Copilot) and notarize Ed25519 + RFC-3161 receipts'
 author: 'The Peripety Company'
 branding:
   icon: 'shield'
