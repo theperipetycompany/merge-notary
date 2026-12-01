@@ -263,7 +263,7 @@ export async function fetchSinglePullRequestEvidence(params: {
     timelineEvents.push({
       event: mappedEvent,
       ...(ev.actor?.login ? { actor: ev.actor.login, actorType: toActorType(ev.actor.type) } : {}),
-      ...(ev.assignee?.login ? { assignee: ev.assignee.login } : {}),
+      ...(ev.assignee?.login ? { assignee: ev.assignee.login, assigneeType: toActorType((ev.assignee as { type?: string }).type) } : {}),
       createdAt: ev.created_at ?? pr.created_at,
       ...(ev.commit_id ? { commitId: ev.commit_id } : {}),
     });
@@ -306,6 +306,40 @@ export async function fetchSinglePullRequestEvidence(params: {
   };
 }
 
+export async function fetchRepoWorkflowRuns(params: {
+  readonly repository: string;
+  readonly token: string;
+  readonly apiBaseUrl?: string;
+  readonly fetchImpl?: FetchLike;
+  readonly allowInsecureLocalhost?: boolean;
+}): Promise<WorkflowRunMetadata[]> {
+  const fetchFn = params.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const base = (params.apiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '');
+  const [owner, repo] = params.repository.split('/') as [string, string];
+  if (!owner || !repo) return [];
+  const prefix = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  try {
+    const runData = await ghGetJson<{ readonly workflow_runs?: GhWorkflowRunRaw[] }>(
+      `${prefix}/actions/runs?per_page=100`,
+      params.token,
+      fetchFn,
+      params.allowInsecureLocalhost,
+    );
+    return (runData.workflow_runs ?? []).map((r) => ({
+      id: r.id,
+      ...(r.name ? { name: r.name } : {}),
+      ...(r.event ? { event: r.event } : {}),
+      ...(r.triggering_actor?.login ? { triggeringActor: r.triggering_actor.login } : {}),
+      ...(r.actor?.login ? { actor: r.actor.login } : {}),
+      ...(r.head_sha ? { headSha: r.head_sha } : {}),
+      ...(r.head_branch ? { headBranch: r.head_branch } : {}),
+      createdAt: r.created_at,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchMergedPrEvidencePopulation(
   opts: FetchPrEvidenceOptions,
 ): Promise<PullRequestEvidenceInput[]> {
@@ -321,27 +355,13 @@ export async function fetchMergedPrEvidencePopulation(
   const cutoffMs = nowMs - windowDays * 86_400_000;
 
   // Fetch recent workflow runs once to correlate deterministic bot triggers quickly
-  let workflowRuns: WorkflowRunMetadata[] = [];
-  try {
-    const runData = await ghGetJson<{ readonly workflow_runs?: GhWorkflowRunRaw[] }>(
-      `${prefix}/actions/runs?per_page=100`,
-      opts.token,
-      fetchFn,
-      opts.allowInsecureLocalhost,
-    );
-    workflowRuns = (runData.workflow_runs ?? []).map((r) => ({
-      id: r.id,
-      ...(r.name ? { name: r.name } : {}),
-      ...(r.event ? { event: r.event } : {}),
-      ...(r.triggering_actor?.login ? { triggeringActor: r.triggering_actor.login } : {}),
-      ...(r.actor?.login ? { actor: r.actor.login } : {}),
-      ...(r.head_sha ? { headSha: r.head_sha } : {}),
-      ...(r.head_branch ? { headBranch: r.head_branch } : {}),
-      createdAt: r.created_at,
-    }));
-  } catch {
-    workflowRuns = [];
-  }
+  const workflowRuns = await fetchRepoWorkflowRuns({
+    repository: opts.repository,
+    token: opts.token,
+    apiBaseUrl: base,
+    fetchImpl: fetchFn,
+    allowInsecureLocalhost: opts.allowInsecureLocalhost,
+  });
 
   const mergedPrNumbers: number[] = [];
   for (let page = 1; page <= 5 && mergedPrNumbers.length < maxPrs; page++) {
@@ -353,18 +373,22 @@ export async function fetchMergedPrEvidencePopulation(
     );
     if (!Array.isArray(pulls) || pulls.length === 0) break;
 
-    let hitOlderThanWindow = false;
+    let hitUpdatedOlderThanWindow = false;
     for (const p of pulls) {
+      const updatedMs = Date.parse(p.updated_at);
+      if (Number.isFinite(updatedMs) && updatedMs < cutoffMs) {
+        hitUpdatedOlderThanWindow = true;
+      }
       if (!p.merged_at) continue;
       const mergedMs = Date.parse(p.merged_at);
       if (Number.isFinite(mergedMs) && mergedMs < cutoffMs) {
-        hitOlderThanWindow = true;
+        // Do NOT abort pagination on merged_at — an old PR commented on recently sorts ahead of recent merges!
         continue;
       }
       mergedPrNumbers.push(p.number);
       if (mergedPrNumbers.length >= maxPrs) break;
     }
-    if (hitOlderThanWindow || pulls.length < 50) break;
+    if (hitUpdatedOlderThanWindow || pulls.length < 50) break;
   }
 
   // Fetch per-PR details in bounded concurrency batches of 6

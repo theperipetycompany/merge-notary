@@ -354,7 +354,10 @@ test('Ed25519 receipt signing, tamper rejection & RFC-3161 DER verification work
 
   // Build RFC-3161 request DER + synthetic TimeStampResp bound to receipt.chainHash
   const reqDer = buildRfc3161RequestDer(unsignedReceipt.chainHash);
-  assert.equal(reqDer.byteLength, 59);
+  assert.ok(reqDer.byteLength >= 59 && reqDer.byteLength <= 80 && reqDer[0] === 0x30);
+  // Minimal 9-byte DER (PKIStatus=0 + empty TimeStampToken SEQUENCE) MUST fail closed
+  const emptyImprintCheck = verifyRfc3161ResponseAgainstDigest('MAcwAwIBADAA', unsignedReceipt.chainHash);
+  assert.equal(emptyImprintCheck.valid, false);
   const tsaTokenB64 = buildSyntheticTimeStampRespBase64(unsignedReceipt.chainHash, '20261130103100Z');
   const parsedTsa = parseRfc3161ResponseDer(tsaTokenB64);
   assert.equal(parsedTsa.validDer, true);
@@ -456,6 +459,17 @@ test('Deterministic random sampling, 6-artifact RFC-8785 Evidence Binder & Vanta
   assert.equal(verifyBad.valid, false);
   assert.ok(verifyBad.reasons.includes('ARTIFACT_HASH_MISMATCH:mergenotary-findings.csv'));
 
+  // Stripping signatureB64Url when publicKeyJwk is provided MUST fail closed (MISSING_SIGNATURE)
+  const cleanMap = new Map(binder.artifacts.map((a) => [a.filename, a.content]));
+  const { signatureB64Url: _stripped, ...unsignedManifest } = binder.manifest;
+  const verifyStripped = await verifyEvidenceBinderPackage({
+    manifest: unsignedManifest,
+    files: cleanMap,
+    publicKeyJwk: kp.publicKeyJwk,
+  });
+  assert.equal(verifyStripped.valid, false);
+  assert.ok(verifyStripped.reasons.includes('MISSING_SIGNATURE'));
+
   const vanta = buildVantaCustomTestPayload({
     externalId: binder.manifest.binderId,
     orgId: 'org_acme',
@@ -476,4 +490,104 @@ test('Deterministic random sampling, 6-artifact RFC-8785 Evidence Binder & Vanta
     keyId: kp.keyId,
   });
   assert.equal(drata.complianceStatus, 'NON_COMPLIANT');
+});
+
+test('Security regressions: pull_request_review run does not hijack triggerActor, re-review clears MN-SOD-004, self-signed digest stays self_attested', async () => {
+  // 1. C1 regression: MergeNotary's own pull_request_review run by independent reviewer `bob`
+  //    MUST NOT overwrite original `issue_comment` trigger actor `alice` (no false MN-SOD-001).
+  const ev = await evaluatePullRequestSod({
+    repository: 'acme/app',
+    prNumber: 101,
+    baseBranch: 'main',
+    headBranch: 'claude/fix-101',
+    headSha: 'a'.repeat(40),
+    state: 'open',
+    prAuthor: 'claude-code-action[bot]',
+    openedAt: '2026-11-30T10:00:00Z',
+    reviews: [{ reviewer: 'bob', state: 'APPROVED', submittedAt: '2026-11-30T10:05:00Z', commitId: 'a'.repeat(40) }],
+    commits: [{ sha: 'a'.repeat(40) }],
+    workflowRuns: [
+      { id: 1, name: 'Claude Code', event: 'issue_comment', triggeringActor: 'alice', headBranch: 'claude/fix-101', headSha: 'a'.repeat(40), createdAt: '2026-11-30T09:58:00Z' },
+      { id: 2, name: 'MergeNotary AI-PR SoD Gate', event: 'pull_request_review', triggeringActor: 'bob', headBranch: 'claude/fix-101', headSha: 'a'.repeat(40), createdAt: '2026-11-30T10:05:05Z' },
+    ],
+  });
+  assert.equal(ev.triggerActor, 'alice');
+  assert.equal(ev.verdict, 'pass');
+  assert.equal(ev.sodCompliant, true);
+
+  // 2. H5 regression: independent re-approval at new headSha after force-push clears MN-SOD-004
+  const reReviewed = await evaluatePullRequestSod({
+    repository: 'acme/app',
+    prNumber: 102,
+    baseBranch: 'main',
+    headBranch: 'claude/fix-102',
+    headSha: 'b'.repeat(40),
+    state: 'merged',
+    prAuthor: 'claude-code-action[bot]',
+    openedAt: '2026-11-30T10:00:00Z',
+    mergedAt: '2026-11-30T10:30:00Z',
+    mergedBy: 'carol',
+    reviews: [
+      { reviewer: 'bob', state: 'APPROVED', submittedAt: '2026-11-30T10:05:00Z', commitId: 'a'.repeat(40) },
+      { reviewer: 'carol', state: 'APPROVED', submittedAt: '2026-11-30T10:25:00Z', commitId: 'b'.repeat(40) },
+    ],
+    commits: [{ sha: 'b'.repeat(40) }],
+    timelineEvents: [{ event: 'head_ref_force_pushed', actor: 'alice', createdAt: '2026-11-30T10:15:00Z' }],
+    workflowRuns: [{ id: 1, name: 'Claude Code', event: 'issue_comment', triggeringActor: 'alice', headBranch: 'claude/fix-102', createdAt: '2026-11-30T09:59:00Z' }],
+  });
+  assert.equal(reReviewed.postApprovalForcePushDetected, false);
+  assert.equal(reReviewed.verdict, 'pass');
+
+  // 3. H4 regression: self-signed embedded publicKeyJwk MUST stay self_attested (never corroborated) unless trusted keyMap is supplied
+  const kp = await generateEd25519KeyPair('untrusted-local');
+  const digest = await createSignedSessionDigest({
+    digestId: 'msd_self_signed',
+    repository: 'acme/app',
+    operatorId: 'alice',
+    agentTool: 'claude-code',
+    model: 'claude-sonnet-4-6',
+    promptSha256: '1'.repeat(64),
+    diffSha256: '2'.repeat(64),
+    commitSha: 'c'.repeat(40),
+    privateKeyJwk: kp.privateKeyJwk,
+    publicKeyJwk: kp.publicKeyJwk,
+    keyId: kp.keyId,
+  });
+  const untrustedEv = await evaluatePullRequestSod({
+    repository: 'acme/app',
+    prNumber: 103,
+    baseBranch: 'main',
+    headBranch: 'feat/local',
+    headSha: 'c'.repeat(40),
+    state: 'merged',
+    prAuthor: 'alice',
+    openedAt: '2026-11-30T10:00:00Z',
+    mergedAt: '2026-11-30T10:10:00Z',
+    mergedBy: 'bob',
+    reviews: [{ reviewer: 'bob', state: 'APPROVED', submittedAt: '2026-11-30T10:08:00Z', commitId: 'c'.repeat(40) }],
+    commits: [{ sha: 'c'.repeat(40) }],
+    sessionDigests: [digest],
+  });
+  assert.equal(untrustedEv.confidence, 'self_attested');
+
+  const trustedKeys = new Map<string, JsonWebKey>([[kp.keyId, kp.publicKeyJwk]]);
+  const trustedEv = await evaluatePullRequestSod(
+    {
+      repository: 'acme/app',
+      prNumber: 103,
+      baseBranch: 'main',
+      headBranch: 'feat/local',
+      headSha: 'c'.repeat(40),
+      state: 'merged',
+      prAuthor: 'alice',
+      openedAt: '2026-11-30T10:00:00Z',
+      mergedAt: '2026-11-30T10:10:00Z',
+      mergedBy: 'bob',
+      reviews: [{ reviewer: 'bob', state: 'APPROVED', submittedAt: '2026-11-30T10:08:00Z', commitId: 'c'.repeat(40) }],
+      commits: [{ sha: 'c'.repeat(40) }],
+      sessionDigests: [digest],
+    },
+    { sessionDigestPublicKeys: trustedKeys },
+  );
+  assert.equal(trustedEv.confidence, 'corroborated');
 });

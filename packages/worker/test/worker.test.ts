@@ -245,6 +245,7 @@ test('Plan enforcement (Free 1-repo cap), Polar webhook upgrade & Admin API roll
       orgId: 'org_indie',
       label: 'Indie Key',
       createdBy: 'test',
+      pepper: local.env.API_KEY_PEPPER,
     });
 
     const makePr = (repo: string, prNumber: number) => ({
@@ -366,6 +367,153 @@ test('Plan enforcement (Free 1-repo cap), Polar webhook upgrade & Admin API roll
     const adminData = (await adminRes.json()) as { kpis: { mrrCents: number; brokenCheckpointsCount: number } };
     assert.equal(adminData.kpis.mrrCents, 4900);
     assert.equal(adminData.kpis.brokenCheckpointsCount, 0);
+  } finally {
+    local.close();
+  }
+});
+
+test('Security regressions: pepper never stored in D1, Polar rejects unsigned org_id/unknown product/incomplete status, session_digests tenant-isolated, SSRF host allowlist', async () => {
+  const local = await createLocalEnv({ seedDemo: true });
+  try {
+    // 1. W3: API_KEY_PEPPER MUST NEVER be stored in api_keys.key_salt
+    const keyRows = await local.db.prepare('SELECT key_salt, key_prefix FROM api_keys').all<{ key_salt: string; key_prefix: string }>();
+    assert.ok(keyRows.results.length >= 1);
+    for (const row of keyRows.results) {
+      assert.equal(row.key_salt.includes(local.env.API_KEY_PEPPER!), false);
+      assert.equal(row.key_salt.length, 32);
+      assert.equal(row.key_prefix.length, 16);
+    }
+
+    // 2. W1: Polar webhook with raw unsigned org_id (no org_binding_token) MUST fail closed with 400
+    const tsSec = Math.floor(Date.now() / 1000);
+    const spoofBody = JSON.stringify({
+      type: 'subscription.active',
+      data: {
+        id: 'sub_spoof_001',
+        customer_id: 'cust_spoof',
+        product_id: local.env.POLAR_STARTER_PRODUCT_ID,
+        status: 'active',
+        metadata: { org_id: 'org_acme_ai_eng' },
+      },
+    });
+    const spoofSig = await signPolarWebhook(local.env.POLAR_WEBHOOK_SECRET!, 'wh_spoof_1', tsSec, spoofBody);
+    const spoofRes = await worker.fetch(
+      new Request('http://127.0.0.1:8789/webhooks/polar', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'webhook-id': 'wh_spoof_1',
+          'webhook-timestamp': String(tsSec),
+          'webhook-signature': spoofSig,
+        },
+        body: spoofBody,
+      }),
+      local.env,
+    );
+    assert.equal(spoofRes.status, 400);
+
+    // 3. W4: Unknown Polar product ID is ignored (200) and does NOT upgrade org
+    const unknownBody = JSON.stringify({
+      type: 'subscription.active',
+      data: {
+        id: 'sub_other_app_001',
+        customer_id: 'cust_other',
+        product_id: 'prod_unrelated_other_app',
+        status: 'active',
+        metadata: { org_id: 'org_acme_ai_eng' },
+      },
+    });
+    const unknownSig = await signPolarWebhook(local.env.POLAR_WEBHOOK_SECRET!, 'wh_unknown_1', tsSec, unknownBody);
+    const unknownRes = await worker.fetch(
+      new Request('http://127.0.0.1:8789/webhooks/polar', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'webhook-id': 'wh_unknown_1',
+          'webhook-timestamp': String(tsSec),
+          'webhook-signature': unknownSig,
+        },
+        body: unknownBody,
+      }),
+      local.env,
+    );
+    assert.equal(unknownRes.status, 200);
+    assert.equal(((await unknownRes.json()) as { ignored?: boolean }).ignored, true);
+
+    // 4. W2: Cross-tenant session_digests cannot overwrite another org's digest row
+    const nowIso = new Date().toISOString();
+    await local.db
+      .prepare(
+        `INSERT INTO orgs (id, slug, name, plan_tier, trust_badge_public, active, created_at, updated_at)
+         VALUES ('org_beta', 'beta-org', 'Beta Org', 'starter', 0, 1, ?, ?)`,
+      )
+      .bind(nowIso, nowIso)
+      .run();
+    const betaKey = await createOrgApiKey(local.db, {
+      orgId: 'org_beta',
+      label: 'Beta Key',
+      createdBy: 'test',
+      pepper: local.env.API_KEY_PEPPER,
+    });
+    const kp = await generateEd25519KeyPair('shared-id');
+    const sharedDigestA = await createSignedSessionDigest({
+      digestId: 'msd_shared_99',
+      repository: 'acme-ai-eng/payments-api',
+      operatorId: 'alice',
+      agentTool: 'codex',
+      model: 'gpt-5-codex',
+      promptSha256: 'a'.repeat(64),
+      diffSha256: 'b'.repeat(64),
+      privateKeyJwk: kp.privateKeyJwk,
+      publicKeyJwk: kp.publicKeyJwk,
+      keyId: kp.keyId,
+    });
+    const sharedDigestB = await createSignedSessionDigest({
+      digestId: 'msd_shared_99',
+      repository: 'beta-org/evil-repo',
+      operatorId: 'mallory',
+      agentTool: 'codex',
+      model: 'gpt-5-codex',
+      promptSha256: 'c'.repeat(64),
+      diffSha256: 'd'.repeat(64),
+      privateKeyJwk: kp.privateKeyJwk,
+      publicKeyJwk: kp.publicKeyJwk,
+      keyId: kp.keyId,
+    });
+    const dResA = await worker.fetch(
+      new Request('http://127.0.0.1:8789/api/v1/session-digests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${local.demoOrgApiKey}` },
+        body: JSON.stringify(sharedDigestA),
+      }),
+      local.env,
+    );
+    assert.equal(dResA.status, 201);
+    const dResB = await worker.fetch(
+      new Request('http://127.0.0.1:8789/api/v1/session-digests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${betaKey.rawKey}` },
+        body: JSON.stringify(sharedDigestB),
+      }),
+      local.env,
+    );
+    assert.equal(dResB.status, 201);
+    const acmeRow = await local.db
+      .prepare('SELECT operator_id FROM session_digests WHERE org_id = ? AND digest_id = ?')
+      .bind('org_acme_ai_eng', 'msd_shared_99')
+      .first<{ operator_id: string }>();
+    assert.equal(acmeRow?.operator_id, 'alice');
+
+    // 5. W6: POST /compliance/sync blocks arbitrary third-party webhook URLs (SSRF / blind relay)
+    const ssrfRes = await worker.fetch(
+      new Request('http://127.0.0.1:8789/api/v1/orgs/acme-ai-eng/compliance/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${local.demoOrgApiKey}` },
+        body: JSON.stringify({ target: 'vanta', webhookUrl: 'https://evil.example/exfil' }),
+      }),
+      local.env,
+    );
+    assert.equal(ssrfRes.status, 400);
   } finally {
     local.close();
   }

@@ -255,7 +255,6 @@ const FORBIDDEN_CUSTOMER_PAYLOAD_FIELDS = new Set<string>([
   'rawcommitmessage',
   'issuebody',
   'commentbody',
-  'code',
   'codesnippet',
   'snippet',
   'blobs',
@@ -271,9 +270,16 @@ const GITHUB_SECRET_REF_RE = /^\$\{\{[ \t]*secrets\.[A-Za-z0-9_]{1,80}[ \t]*\}\}
 const ENV_VAR_REF_RE = /^\$(?:[A-Z_][A-Z0-9_]{0,79}|\{[A-Z_][A-Z0-9_]{0,79}\})$/;
 
 const DIFF_CONTENT_RE = /(?:^|\r?\n)(?:diff --git a\/[^\r\n]+ b\/[^\r\n]+|@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@|\+\+\+ b\/[^\r\n]+|--- a\/[^\r\n]+)/;
-const FENCED_CODE_RE = /```[a-zA-Z0-9_-]{0,24}\r?\n[\s\S]{1,4096}```/;
+const FENCED_CODE_OPEN_RE = /```[a-zA-Z0-9_+#.-]{0,24}\r?\n/;
 const MULTILINE_CODE_RE = /(?:^|\r?\n)[ \t]{0,8}(?:export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+|import\s+[\w*{][^;\r\n]{1,120}\s+from\s+['"]|def\s+[a-zA-Z_]\w*\s*\(|func\s+[a-zA-Z_]\w*\s*\()/;
 const EMAIL_RE = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}\.[A-Za-z]{2,24}/;
+
+function hasFencedCodeBlock(text: string): boolean {
+  const m = FENCED_CODE_OPEN_RE.exec(text);
+  if (!m) return false;
+  const openEnd = m.index + m[0].length;
+  return text.indexOf('```', openEnd) !== -1;
+}
 
 function normalizeFieldName(key: string): string {
   return key.toLowerCase().replace(/[-_.\s/]+/g, '');
@@ -377,8 +383,13 @@ function findStringSecretSpans(text: string, maxLength: number, maxMatches = Inf
 }
 
 function redactPemBlocks(input: string): string {
-  return input.replace(
-    /-----BEGIN ([A-Za-z0-9 ]{0,40}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]{0,16384}?-----END \1-----/gi,
+  const complete = input.replace(
+    /-----BEGIN ([A-Za-z0-9 ]{0,40}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]{0,65536}?-----END \1-----/gi,
+    '[REDACTED:pem_private_key]',
+  );
+  // Also redact truncated PEM private keys lacking a closing -----END line
+  return complete.replace(
+    /-----BEGIN (?:[A-Za-z0-9 ]{0,40}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:\r?\n[A-Za-z0-9+/=\s]{1,65536})?/gi,
     '[REDACTED:pem_private_key]',
   );
 }
@@ -446,7 +457,8 @@ export function scanPayloadFirewall(
 
   function scanStringForCustomerContent(str: string, path: string): void {
     if (!checkCustomer || customerDetections.length >= opts.maxDetections) return;
-    if (DIFF_CONTENT_RE.test(str)) {
+    const bounded = str.length > opts.maxStringLength ? str.slice(0, opts.maxStringLength) : str;
+    if (DIFF_CONTENT_RE.test(bounded)) {
       customerDetections.push({
         kind: 'raw_diff',
         ruleId: 'unified_git_diff',
@@ -456,7 +468,7 @@ export function scanPayloadFirewall(
       });
       return;
     }
-    if (FENCED_CODE_RE.test(str)) {
+    if (hasFencedCodeBlock(bounded)) {
       customerDetections.push({
         kind: 'source_code',
         ruleId: 'fenced_code_block',
@@ -466,7 +478,7 @@ export function scanPayloadFirewall(
       });
       return;
     }
-    if (str.includes('\n') && MULTILINE_CODE_RE.test(str)) {
+    if (bounded.includes('\n') && MULTILINE_CODE_RE.test(bounded)) {
       customerDetections.push({
         kind: 'source_code',
         ruleId: 'multiline_source_code',
@@ -476,7 +488,7 @@ export function scanPayloadFirewall(
       });
       return;
     }
-    if (opts.rejectEmails && EMAIL_RE.test(str)) {
+    if (opts.rejectEmails && EMAIL_RE.test(bounded)) {
       customerDetections.push({
         kind: 'pii_email',
         ruleId: 'plaintext_email_address',
@@ -605,6 +617,7 @@ export function scanPayloadFirewall(
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i]!;
       scanStringForSecrets(k, `${path}.<key#${i}>`);
+      scanStringForCustomerContent(k, `${path}.<key#${i}>`);
       walk(record[k], path === '$' ? `$.${k}` : `${path}.${k}`, depth + 1, k);
     }
   }

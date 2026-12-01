@@ -15,7 +15,7 @@
  *    - `MN-SOD-006`: External-UI / local coding agent self-approval or unreviewed merge
  */
 
-import { verifyCanonicalPayload } from './crypto.ts';
+import { canonicalJson, constantTimeEqual, sha256Hex, verifyCanonicalPayload } from './crypto.ts';
 import { SCHEMA_VERSIONS } from './types.ts';
 import type {
   ActorType,
@@ -64,12 +64,43 @@ const KNOWN_BOT_MAP: Readonly<Record<string, KnownCodingAgentKind>> = {
 const EXTERNAL_UI_BOT_KINDS = new Set<KnownCodingAgentKind>(['devin', 'cursor_cloud']);
 
 const AI_COAUTHOR_MARKERS: ReadonlyArray<{ readonly pattern: RegExp; readonly kind: KnownCodingAgentKind }> = [
-  { pattern: /\bclaude\b/i, kind: 'claude_code_local' },
+  { pattern: /\bclaude[- ]?code\b|noreply@anthropic\.com|\banthropic\b/i, kind: 'claude_code_local' },
   { pattern: /\bcodex\b|\bopenai\b/i, kind: 'codex_cli_local' },
-  { pattern: /\bcursor\b/i, kind: 'cursor_local' },
-  { pattern: /\bdevin\b/i, kind: 'devin' },
-  { pattern: /\bcopilot\b/i, kind: 'copilot_agent' },
+  { pattern: /\bcursoragent\b|\bcursor[- ]?agent\b|cursor\.sh|cursor\.com/i, kind: 'cursor_local' },
+  { pattern: /\bdevin[- ]?ai\b|devin\[bot\]|cognition\.ai/i, kind: 'devin' },
+  { pattern: /\bcopilot[- ]?swe[- ]?agent\b|\bcopilot\b.*\[bot\]|github[- ]?copilot/i, kind: 'copilot_agent' },
 ];
+
+const NON_TRIGGER_WORKFLOW_EVENTS = new Set([
+  'pull_request_review',
+  'pull_request_review_comment',
+  'pull_request_review_thread',
+  'status',
+  'check_run',
+  'check_suite',
+  'merge_group',
+  'deployment',
+  'deployment_status',
+]);
+
+const TRIGGER_EVENT_PRIORITY: Readonly<Record<string, number>> = {
+  issue_comment: 0,
+  issues: 1,
+  workflow_dispatch: 2,
+  pull_request_target: 3,
+  pull_request: 4,
+  push: 5,
+};
+
+function isMergeNotaryOwnWorkflow(name?: string): boolean {
+  const norm = (name ?? '').trim().toLowerCase();
+  return norm.includes('mergenotary') || norm.includes('merge-notary') || norm.includes('merge notary');
+}
+
+function safeParseTime(iso?: string): number {
+  if (!iso) return Number.NaN;
+  return Date.parse(iso);
+}
 
 export function normalizeLogin(login: string | null | undefined): string {
   return (login ?? '').trim().toLowerCase();
@@ -139,18 +170,53 @@ interface TriggerCorrelationResult {
 }
 
 function correlateDeterministicBotTrigger(pr: PullRequestEvidenceInput): TriggerCorrelationResult {
-  const openedMs = Date.parse(pr.openedAt);
+  const openedMs = safeParseTime(pr.openedAt);
   const headSha = pr.headSha.trim().toLowerCase();
+  const commitShas = new Set((pr.commits ?? []).map((c) => c.sha.trim().toLowerCase()).filter(Boolean));
+  if (headSha) commitShas.add(headSha);
 
-  // 1. Correlate GitHub Actions workflow run triggering_actor / actor
-  const runs = [...(pr.workflowRuns ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  // 1. Correlate GitHub Actions workflow run triggering_actor / actor.
+  //    Exclude non-triggering post-PR review/check events and MergeNotary's own gate runs.
+  //    Sort oldest-first (prioritizing explicit trigger events like issue_comment/issues/workflow_dispatch)
+  //    so subsequent reviewer actions or workflow re-runs cannot hijack or spoof the original trigger actor.
+  const runs = [...(pr.workflowRuns ?? [])]
+    .filter((run) => {
+      const ev = (run.event ?? '').trim().toLowerCase();
+      if (ev && NON_TRIGGER_WORKFLOW_EVENTS.has(ev)) return false;
+      if (isMergeNotaryOwnWorkflow(run.name)) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const pa = TRIGGER_EVENT_PRIORITY[(a.event ?? '').trim().toLowerCase()] ?? 10;
+      const pb = TRIGGER_EVENT_PRIORITY[(b.event ?? '').trim().toLowerCase()] ?? 10;
+      if (pa !== pb) return pa - pb;
+      const ta = safeParseTime(a.createdAt);
+      const tb = safeParseTime(b.createdAt);
+      if (!Number.isFinite(ta) && !Number.isFinite(tb)) return 0;
+      if (!Number.isFinite(ta)) return 1;
+      if (!Number.isFinite(tb)) return -1;
+      return ta - tb;
+    });
+
   for (const run of runs) {
-    const runBranchMatch = run.headBranch && run.headBranch === pr.headBranch;
-    const runShaMatch = run.headSha && run.headSha.toLowerCase() === headSha;
-    const runTimeMs = Date.parse(run.createdAt);
-    const plausibleTiming = !Number.isFinite(openedMs) || !Number.isFinite(runTimeMs) || runTimeMs <= openedMs + 300_000;
+    const runBranchMatch = Boolean(run.headBranch && pr.headBranch && run.headBranch === pr.headBranch);
+    const runShaLower = (run.headSha ?? '').trim().toLowerCase();
+    const runShaMatch = Boolean(runShaLower && (runShaLower === headSha || commitShas.has(runShaLower)));
+    const runTimeMs = safeParseTime(run.createdAt);
+    const withinWindow =
+      Number.isFinite(openedMs) &&
+      Number.isFinite(runTimeMs) &&
+      runTimeMs >= openedMs - 24 * 3600_000 &&
+      runTimeMs <= openedMs + 300_000;
+    const isExplicitTriggerEvent =
+      run.event === 'issue_comment' || run.event === 'issues' || run.event === 'workflow_dispatch';
     const candidate = run.triggeringActor || run.actor;
-    if ((runShaMatch || runBranchMatch || plausibleTiming) && candidate && !isBotAccount(candidate)) {
+
+    if (
+      candidate &&
+      !isBotAccount(candidate) &&
+      ((runShaMatch || runBranchMatch) && withinWindow || (isExplicitTriggerEvent && withinWindow && (runShaMatch || runBranchMatch || !run.headBranch)))
+    ) {
       return {
         triggerActor: candidate,
         source: 'workflow_run_actor',
@@ -160,9 +226,16 @@ function correlateDeterministicBotTrigger(pr: PullRequestEvidenceInput): Trigger
   }
 
   // 2. Correlate timeline issue/PR assignments & cross-references
-  const timeline = [...(pr.timelineEvents ?? [])].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const timeline = [...(pr.timelineEvents ?? [])].sort((a, b) => {
+    const ta = safeParseTime(a.createdAt);
+    const tb = safeParseTime(b.createdAt);
+    if (!Number.isFinite(ta) && !Number.isFinite(tb)) return 0;
+    if (!Number.isFinite(ta)) return 1;
+    if (!Number.isFinite(tb)) return -1;
+    return ta - tb;
+  });
   for (const ev of timeline) {
-    if (ev.event === 'assigned' && ev.assignee && isBotAccount(ev.assignee)) {
+    if (ev.event === 'assigned' && ev.assignee && isBotAccount(ev.assignee, ev.assigneeType)) {
       if (ev.actor && !isBotAccount(ev.actor, ev.actorType)) {
         return {
           triggerActor: ev.actor,
@@ -235,31 +308,53 @@ function correlateDeterministicBotTrigger(pr: PullRequestEvidenceInput): Trigger
   };
 }
 
+export async function verifySingleSessionDigest(
+  d: AgentSessionDigest,
+  keyMap?: ReadonlyMap<string, JsonWebKey>,
+): Promise<{ readonly valid: boolean; readonly trustedKey: boolean }> {
+  const payload = {
+    schemaVersion: d.schemaVersion,
+    digestId: d.digestId,
+    ...(d.repository !== undefined ? { repository: d.repository } : {}),
+    operatorId: d.operatorId,
+    agentTool: d.agentTool,
+    model: d.model,
+    promptSha256: d.promptSha256,
+    diffSha256: d.diffSha256,
+    ...(d.commitSha !== undefined ? { commitSha: d.commitSha } : {}),
+    createdAt: d.createdAt,
+    keyId: d.keyId,
+  };
+  const expectedDigest = sha256Hex(canonicalJson(payload));
+  if (!d.digestSha256 || !constantTimeEqual(expectedDigest, d.digestSha256.toLowerCase())) {
+    return { valid: false, trustedKey: false };
+  }
+  const trustedJwk = keyMap?.get(d.keyId);
+  if (trustedJwk) {
+    const ok = await verifyCanonicalPayload(payload, d.signatureB64Url, trustedJwk);
+    return { valid: ok, trustedKey: ok };
+  }
+  if (d.publicKeyJwk) {
+    const ok = await verifyCanonicalPayload(payload, d.signatureB64Url, d.publicKeyJwk);
+    return { valid: ok, trustedKey: false };
+  }
+  return { valid: false, trustedKey: false };
+}
+
 async function countVerifiedSessionDigests(
   digests: readonly AgentSessionDigest[],
   keyMap?: ReadonlyMap<string, JsonWebKey>,
-): Promise<number> {
-  let verified = 0;
+): Promise<{ readonly totalVerified: number; readonly trustedVerified: number }> {
+  let totalVerified = 0;
+  let trustedVerified = 0;
   for (const d of digests) {
-    const keyJwk = d.publicKeyJwk ?? keyMap?.get(d.keyId);
-    if (!keyJwk) continue;
-    const payload = {
-      schemaVersion: d.schemaVersion,
-      digestId: d.digestId,
-      ...(d.repository !== undefined ? { repository: d.repository } : {}),
-      operatorId: d.operatorId,
-      agentTool: d.agentTool,
-      model: d.model,
-      promptSha256: d.promptSha256,
-      diffSha256: d.diffSha256,
-      ...(d.commitSha !== undefined ? { commitSha: d.commitSha } : {}),
-      createdAt: d.createdAt,
-      keyId: d.keyId,
-    };
-    const ok = await verifyCanonicalPayload(payload, d.signatureB64Url, keyJwk);
-    if (ok) verified += 1;
+    const res = await verifySingleSessionDigest(d, keyMap);
+    if (res.valid) {
+      totalVerified += 1;
+      if (res.trustedKey) trustedVerified += 1;
+    }
   }
-  return verified;
+  return { totalVerified, trustedVerified };
 }
 
 function getLatestCommitTimeMs(commits: readonly PrCommitMetadata[]): number {
@@ -272,9 +367,17 @@ function getLatestCommitTimeMs(commits: readonly PrCommitMetadata[]): number {
 }
 
 function getEffectiveReviewerStates(reviews: readonly PrReviewRecord[]): PrReviewRecord[] {
-  const sorted = [...reviews].sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
+  const sorted = [...reviews].sort((a, b) => {
+    const ta = safeParseTime(a.submittedAt);
+    const tb = safeParseTime(b.submittedAt);
+    if (!Number.isFinite(ta) && !Number.isFinite(tb)) return 0;
+    if (!Number.isFinite(ta)) return 1;
+    if (!Number.isFinite(tb)) return -1;
+    return ta - tb;
+  });
   const byReviewer = new Map<string, PrReviewRecord>();
   for (const rev of sorted) {
+    if (rev.state === 'PENDING') continue;
     const key = normalizeLogin(rev.reviewer);
     if (!key) continue;
     // COMMENTED reviews do not clear an earlier APPROVED or CHANGES_REQUESTED unless they are formal states
@@ -293,7 +396,7 @@ function makeRemediationHint(ruleId: SodFinding['ruleId'], repository: string, p
         summary: 'Require an independent human reviewer (distinct from the prompt/workflow trigger actor) to approve the final PR commit.',
         commands: [
           `gh pr review ${prNumber} --repo ${repository} --request-changes -b "SoD policy: trigger actor cannot self-approve AI PR"`,
-          'npx mergenotary audit . --json',
+          'npx @mergenotary/cli audit . --json',
         ],
         docsUrl: 'https://mergenotary.dev/docs#sod-rules',
       };
@@ -301,7 +404,7 @@ function makeRemediationHint(ruleId: SodFinding['ruleId'], repository: string, p
       return {
         summary: 'Disable bot auto-merge without prior independent human review and enforce required approving reviews in GitHub Rulesets.',
         commands: [
-          'npx mergenotary init-hooks',
+          'npx @mergenotary/cli init-hooks',
           'gh api repos/{owner}/{repo}/branches/main/protection',
         ],
         docsUrl: 'https://mergenotary.dev/docs#sod-rules',
@@ -309,7 +412,7 @@ function makeRemediationHint(ruleId: SodFinding['ruleId'], repository: string, p
     case 'MN-SOD-003':
       return {
         summary: 'Enable "Do not allow bypassing the above settings" (enforce_admins) on protected branches and prohibit unreviewed merges.',
-        commands: ['npx mergenotary audit . --json'],
+        commands: ['npx @mergenotary/cli audit . --json'],
         docsUrl: 'https://mergenotary.dev/docs#branch-protection',
       };
     case 'MN-SOD-004':
@@ -321,13 +424,13 @@ function makeRemediationHint(ruleId: SodFinding['ruleId'], repository: string, p
     case 'MN-SOD-005':
       return {
         summary: 'Include explicit MergeNotary-Operator trailers or workflow triggering_actor correlation so bot PR provenance is auditable.',
-        commands: ['npx mergenotary init-hooks --yes'],
+        commands: ['npx @mergenotary/cli init-hooks --yes'],
         docsUrl: 'https://mergenotary.dev/docs#attribution',
       };
     case 'MN-SOD-006':
       return {
         summary: 'Ensure local or external-UI coding agent PRs receive at least one independent human approval distinct from the session operator.',
-        commands: ['npx mergenotary init-hooks --yes', 'npx mergenotary audit . --json'],
+        commands: ['npx @mergenotary/cli init-hooks --yes', 'npx @mergenotary/cli audit . --json'],
         docsUrl: 'https://mergenotary.dev/docs#session-digests',
       };
   }
@@ -343,11 +446,12 @@ export async function evaluatePullRequestSod(
   const isBotAuthor = isBotAccount(pr.prAuthor, pr.prAuthorType);
   const botKind = classifyBotKind(pr.prAuthor, pr.prAuthorType);
   const sessionDigests = pr.sessionDigests ?? [];
-  const sessionDigestVerifiedCount = await countVerifiedSessionDigests(
+  const digestCounts = await countVerifiedSessionDigests(
     sessionDigests,
     options?.sessionDigestPublicKeys,
   );
-  const localCommitSignal = detectLocalAgentFromCommits(pr.commits);
+  const sessionDigestVerifiedCount = digestCounts.totalVerified;
+  const localCommitSignal = detectLocalAgentFromCommits(pr.commits ?? []);
 
   const hasExternalOrLocalSignal =
     sessionDigests.length > 0 ||
@@ -371,7 +475,9 @@ export async function evaluatePullRequestSod(
       if (sessionDigests.length > 0) {
         triggerActor = sessionDigests[0]!.operatorId;
         triggerAttributionSource = 'session_digest';
-        confidence = sessionDigestVerifiedCount > 0 ? 'corroborated' : 'self_attested';
+        // Only digests signed by a caller-trusted key promote confidence to 'corroborated';
+        // self-signed embedded publicKeyJwk digests remain explicitly 'self_attested'.
+        confidence = digestCounts.trustedVerified > 0 ? 'corroborated' : 'self_attested';
       }
     } else {
       track = 'deterministic_github_bot';
@@ -381,7 +487,7 @@ export async function evaluatePullRequestSod(
     if (sessionDigests.length > 0) {
       triggerActor = sessionDigests[0]!.operatorId;
       triggerAttributionSource = 'session_digest';
-      confidence = sessionDigestVerifiedCount > 0 ? 'corroborated' : 'self_attested';
+      confidence = digestCounts.trustedVerified > 0 ? 'corroborated' : 'self_attested';
     } else {
       triggerActor = localCommitSignal.operatorHint ?? pr.prAuthor;
       triggerAttributionSource = 'commit_coauthor';
@@ -394,22 +500,22 @@ export async function evaluatePullRequestSod(
     confidence = 'deterministic';
   }
 
-  const effectiveReviews = getEffectiveReviewerStates(pr.reviews);
+  const effectiveReviews = getEffectiveReviewerStates(pr.reviews ?? []);
   const approvedReviews = effectiveReviews.filter((r) => r.state === 'APPROVED');
   const allApprovers = approvedReviews.map((r) => r.reviewer);
 
   // Detect post-approval force-push or unreviewed commits pushed after approval
   const headShaLower = pr.headSha.trim().toLowerCase();
   const forcePushEvents = (pr.timelineEvents ?? []).filter((e) => e.event === 'head_ref_force_pushed');
-  const latestCommitMs = getLatestCommitTimeMs(pr.commits);
+  const latestCommitMs = getLatestCommitTimeMs(pr.commits ?? []);
 
   const validAtHeadApprovals: PrReviewRecord[] = [];
   const staleApprovals: PrReviewRecord[] = [];
 
   for (const rev of approvedReviews) {
-    const revTimeMs = Date.parse(rev.submittedAt);
+    const revTimeMs = safeParseTime(rev.submittedAt);
     const forcePushedAfter = forcePushEvents.some((fp) => {
-      const fpMs = Date.parse(fp.createdAt);
+      const fpMs = safeParseTime(fp.createdAt);
       return Number.isFinite(fpMs) && Number.isFinite(revTimeMs) && fpMs > revTimeMs;
     });
     const commitMismatch = Boolean(rev.commitId && rev.commitId.trim().toLowerCase() !== headShaLower);
@@ -422,13 +528,6 @@ export async function evaluatePullRequestSod(
       validAtHeadApprovals.push(rev);
     }
   }
-
-  const postApprovalForcePushDetected =
-    forcePushEvents.some((fp) => {
-      const fpMs = Date.parse(fp.createdAt);
-      return approvedReviews.some((r) => Number.isFinite(fpMs) && fpMs > Date.parse(r.submittedAt));
-    }) ||
-    (staleApprovals.length > 0 && validAtHeadApprovals.length === 0);
 
   const normTrigger = normalizeLogin(triggerActor);
   const normAuthor = normalizeLogin(pr.prAuthor);
@@ -445,6 +544,19 @@ export async function evaluatePullRequestSod(
       return true;
     })
     .map((r) => r.reviewer);
+
+  // Post-approval tampering fires only when NO independent human has approved the current head SHA
+  // after the force-push or new commit injection (prevents permanent false positives after re-review
+  // and prevents bot/self-approvals at head SHA from masking unreviewed post-approval changes).
+  const hadForcePushAfterAnyApproval = forcePushEvents.some((fp) => {
+    const fpMs = safeParseTime(fp.createdAt);
+    return approvedReviews.some((r) => {
+      const rMs = safeParseTime(r.submittedAt);
+      return Number.isFinite(fpMs) && Number.isFinite(rMs) && fpMs > rMs;
+    });
+  });
+  const postApprovalForcePushDetected =
+    independentApprovers.length === 0 && (hadForcePushAfterAnyApproval || staleApprovals.length > 0);
 
   const triggerSelfApprovals = validAtHeadApprovals.filter((r) => {
     const normRev = normalizeLogin(r.reviewer);
@@ -487,13 +599,18 @@ export async function evaluatePullRequestSod(
       triggerActor &&
       (triggerSelfApprovals.length > 0 || (pr.state === 'merged' && normMergedBy === normTrigger && independentApprovers.length === 0))
     ) {
-      const severity = independentApprovers.length === 0 ? 'critical' : 'high';
+      const hasIndependent = independentApprovers.length > 0;
+      const severity = hasIndependent ? 'medium' : 'critical';
       addFinding(
         'MN-SOD-001',
         'deterministic_github_bot',
         severity,
-        `Bot-proxy self-approval on PR #${pr.prNumber} (${triggerActor} triggered & approved ${pr.prAuthor})`,
-        `Human actor "${triggerActor}" initiated "${pr.prAuthor}" via ${triggerAttributionSource}, then ${triggerSelfApprovals.length > 0 ? 'approved' : 'merged'} the bot PR without an independent human reviewer at head SHA.`,
+        hasIndependent
+          ? `Trigger actor self-approval recorded on PR #${pr.prNumber} (mitigated by independent reviewer)`
+          : `Bot-proxy self-approval on PR #${pr.prNumber} (${triggerActor} triggered & approved ${pr.prAuthor})`,
+        hasIndependent
+          ? `Human actor "${triggerActor}" initiated "${pr.prAuthor}" via ${triggerAttributionSource} and also submitted an approval; independent human reviewer(s) (${independentApprovers.join(', ')}) approved at head SHA.`
+          : `Human actor "${triggerActor}" initiated "${pr.prAuthor}" via ${triggerAttributionSource}, then ${triggerSelfApprovals.length > 0 ? 'approved' : 'merged'} the bot PR without an independent human reviewer at head SHA.`,
       );
     }
 

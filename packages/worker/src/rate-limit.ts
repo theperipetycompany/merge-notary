@@ -3,6 +3,7 @@
  */
 
 import { sha256HexAsync } from '../../core/src/index.ts';
+import { resolveFingerprintSalt } from './storage.ts';
 import type { D1LikeDatabase, WorkerEnv } from './types.ts';
 
 export interface RateLimitResult {
@@ -27,7 +28,7 @@ export async function buildClientRateLimitKey(
   scope: string,
 ): Promise<string> {
   const ip = request.headers.get('cf-connecting-ip')?.trim().toLowerCase() || 'unknown';
-  const salt = env.FINGERPRINT_HMAC_SALT || 'mergenotary-local-rate-salt-32-chars';
+  const salt = resolveFingerprintSalt(env);
   const digest = await sha256HexAsync(`${salt}|${ip}`);
   return `${scope}:${digest.slice(0, 32)}`;
 }

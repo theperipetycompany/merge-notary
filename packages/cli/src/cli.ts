@@ -55,6 +55,7 @@ import {
   detectRepoSlugFromGitDir,
   ensureLocalHookSigningKey,
   findGitRoot,
+  isWithinRoot,
   loadLocalSessionDigests,
   readBoundedFile,
   resolveSafeInputFile,
@@ -62,6 +63,7 @@ import {
 } from './git-local.ts';
 import {
   fetchMergedPrEvidencePopulation,
+  fetchRepoWorkflowRuns,
   fetchSinglePullRequestEvidence,
   GitHubApiError,
 } from './github-audit.ts';
@@ -704,10 +706,18 @@ async function handleVerify(parsed: ParsedArgs, io: CliIo, format: 'json' | 'ter
   if (!fs.existsSync(absTarget)) {
     throw new CliError(EXIT_CODES.NOT_FOUND, 'TARGET_NOT_FOUND', `Verification target "${target}" does not exist.`);
   }
+  const targetStat = fs.lstatSync(absTarget);
+  if (targetStat.isSymbolicLink()) {
+    throw new CliError(EXIT_CODES.USAGE, 'SYMLINK_REJECTED', `Refusing to verify symlink target "${target}".`);
+  }
 
-  if (isBinder || fs.lstatSync(absTarget).isDirectory()) {
-    const manifestPath = path.join(absTarget, 'manifest.sha256.json');
-    if (!fs.existsSync(manifestPath)) {
+  if (isBinder || targetStat.isDirectory()) {
+    if (!targetStat.isDirectory()) {
+      throw new CliError(EXIT_CODES.USAGE, 'NOT_A_DIRECTORY', `--binder target "${target}" must be a directory.`);
+    }
+    const realTarget = fs.realpathSync(absTarget);
+    const manifestPath = path.join(realTarget, 'manifest.sha256.json');
+    if (!fs.existsSync(manifestPath) || fs.lstatSync(manifestPath).isSymbolicLink()) {
       throw new CliError(EXIT_CODES.NOT_FOUND, 'MANIFEST_NOT_FOUND', `Missing manifest.sha256.json inside "${target}"`);
     }
     const manifestRaw = readBoundedFile(manifestPath, 1024 * 1024);
@@ -715,8 +725,25 @@ async function handleVerify(parsed: ParsedArgs, io: CliIo, format: 'json' | 'ter
     assertNoPrototypePollution(manifest);
     const files = new Map<string, string>();
     for (const art of manifest.artifacts ?? []) {
-      const fpath = path.join(absTarget, art.filename);
+      if (
+        typeof art?.filename !== 'string' ||
+        art.filename.length === 0 ||
+        art.filename.includes('/') ||
+        art.filename.includes('\\') ||
+        art.filename === '.' ||
+        art.filename === '..'
+      ) {
+        throw new CliError(EXIT_CODES.USAGE, 'INVALID_MANIFEST_FILENAME', 'Manifest contains unsafe artifact filename');
+      }
+      const fpath = path.resolve(realTarget, art.filename);
+      if (!isWithinRoot(realTarget, fpath)) {
+        throw new CliError(EXIT_CODES.USAGE, 'PATH_TRAVERSAL_REJECTED', 'Manifest artifact escapes binder directory');
+      }
       if (fs.existsSync(fpath)) {
+        const fst = fs.lstatSync(fpath);
+        if (fst.isSymbolicLink() || !fst.isFile()) {
+          throw new CliError(EXIT_CODES.USAGE, 'SYMLINK_REJECTED', `Refusing to read non-regular artifact "${art.filename}"`);
+        }
         files.set(art.filename, readBoundedFile(fpath, 10 * 1024 * 1024));
       }
     }
@@ -795,14 +822,21 @@ async function handleInitHooks(parsed: ParsedArgs, io: CliIo, format: 'json' | '
   const postPath = path.join(hooksDir, 'post-commit');
   const configPath = path.join(gitRoot, '.mergenotary', 'config.json');
 
-  if (!dryRun && !force && (fs.existsSync(prepPath) || fs.existsSync(postPath))) {
-    const existingPrep = fs.existsSync(prepPath) ? readBoundedFile(prepPath, 64 * 1024) : '';
-    if (existingPrep && !existingPrep.includes('MergeNotary')) {
-      throw new CliError(
-        EXIT_CODES.USAGE,
-        'EXISTING_HOOK_CONFLICT',
-        'Existing non-MergeNotary git hook found at .git/hooks/prepare-commit-msg. Pass --force to overwrite.',
-      );
+  if (!dryRun && !force) {
+    for (const [hookName, hookPath] of [
+      ['prepare-commit-msg', prepPath],
+      ['post-commit', postPath],
+    ] as const) {
+      if (fs.existsSync(hookPath)) {
+        const existing = readBoundedFile(hookPath, 64 * 1024);
+        if (existing && !existing.includes('MergeNotary')) {
+          throw new CliError(
+            EXIT_CODES.USAGE,
+            'EXISTING_HOOK_CONFLICT',
+            `Existing non-MergeNotary git hook found at .git/hooks/${hookName}. Pass --force to overwrite.`,
+          );
+        }
+      }
     }
   }
 
@@ -817,8 +851,6 @@ async function handleInitHooks(parsed: ParsedArgs, io: CliIo, format: 'json' | '
   };
 
   if (!dryRun) {
-    fs.mkdirSync(hooksDir, { recursive: true });
-    fs.mkdirSync(path.join(gitRoot, '.mergenotary', 'digests'), { recursive: true });
     writeContainedRegularFile(gitRoot, prepPath, buildPrepareCommitMsgHookScript(), 0o755);
     writeContainedRegularFile(gitRoot, postPath, buildPostCommitHookScript(), 0o755);
     writeContainedRegularFile(gitRoot, configPath, `${JSON.stringify(configObj, null, 2)}\n`, 0o644);
@@ -857,6 +889,9 @@ async function handleHookRecord(parsed: ParsedArgs, io: CliIo, format: 'json' | 
   const model = strFlag(parsed.flags, 'model') ?? io.env.MERGENOTARY_MODEL ?? 'unspecified';
   const operatorId = strFlag(parsed.flags, 'operator') ?? io.env.MERGENOTARY_OPERATOR ?? io.env.USER ?? 'local-operator';
   const commitSha = strFlag(parsed.flags, 'commit');
+  if (commitSha !== undefined && !/^[0-9a-f]{7,40}$/i.test(commitSha)) {
+    throw new CliError(EXIT_CODES.USAGE, 'INVALID_COMMIT_SHA', '--commit must be a 7-40 character hex commit SHA');
+  }
   const repoSlug = strFlag(parsed.flags, 'repo') ?? detectRepoSlugFromGitDir(gitRoot) ?? undefined;
 
   let promptSha256 = strFlag(parsed.flags, 'prompt-hash') ?? io.env.MERGENOTARY_PROMPT_SHA256;
@@ -894,7 +929,6 @@ async function handleHookRecord(parsed: ParsedArgs, io: CliIo, format: 'json' | 
 
   const relOut = `.mergenotary/digests/${commitSha ? commitSha.slice(0, 12) : digestId}.json`;
   if (!dryRun && !trailerOnly) {
-    fs.mkdirSync(path.join(gitRoot, '.mergenotary', 'digests'), { recursive: true });
     writeContainedRegularFile(gitRoot, relOut, `${JSON.stringify(digest, null, 2)}\n`, 0o644);
   }
 
@@ -950,6 +984,7 @@ async function handleNotarize(parsed: ParsedArgs, io: CliIo, format: 'json' | 't
         pull_request?: { number?: number };
         repository?: { full_name?: string };
       };
+      assertNoPrototypePollution(evJson);
       if (!Number.isInteger(prNumber) && evJson.pull_request?.number) prNumber = evJson.pull_request.number;
       if (!repoSlug && evJson.repository?.full_name) repoSlug = evJson.repository.full_name;
     }
@@ -958,26 +993,42 @@ async function handleNotarize(parsed: ParsedArgs, io: CliIo, format: 'json' | 't
       throw new CliError(EXIT_CODES.USAGE, 'MISSING_PR_TARGET', 'Provide --input <pr.json> or --repo <owner/repo> --pr <number>');
     }
 
+    const ghApiUrl = strFlag(parsed.flags, 'github-api');
     const tokenRes = resolveGitHubToken(io.env, {
       tokenEnvName: strFlag(parsed.flags, 'token-env'),
+      apiBaseUrl: ghApiUrl,
       ghAuthFallback: io.resolveGhToken,
     });
     if (!tokenRes.token) {
       throw new CliError(EXIT_CODES.AUTH, 'GITHUB_AUTH_REQUIRED', 'GitHub token required to fetch PR metadata for notarization.');
     }
 
+    const gitRoot = findGitRoot(io.cwd);
+    const localSessionDigests = gitRoot ? loadLocalSessionDigests(gitRoot) : [];
+    const workflowRuns = await fetchRepoWorkflowRuns({
+      repository: repoSlug,
+      token: tokenRes.token,
+      apiBaseUrl: ghApiUrl,
+      fetchImpl: io.fetchImpl,
+      allowInsecureLocalhost: allowLocalhost,
+    });
+
     prInput = await fetchSinglePullRequestEvidence({
       repository: repoSlug,
       prNumber,
       token: tokenRes.token,
-      apiBaseUrl: strFlag(parsed.flags, 'github-api'),
+      apiBaseUrl: ghApiUrl,
       fetchImpl: io.fetchImpl,
       allowInsecureLocalhost: allowLocalhost,
+      workflowRuns,
+      localSessionDigests,
     });
   }
 
   assertZeroCustomerPayload(prInput, 'notarize-payload');
-  const evaluation = await evaluatePullRequestSod(prInput);
+  const evaluation = await evaluatePullRequestSod(prInput, {
+    strictBotAttribution: boolFlag(parsed.flags, 'strict-bot-attribution'),
+  });
 
   if (dryRun) {
     const payload = { ok: true, dryRun: true, exitCode: EXIT_CODES.DRY_RUN, evaluation };
@@ -1025,7 +1076,7 @@ async function handleNotarize(parsed: ParsedArgs, io: CliIo, format: 'json' | 't
   if (format === 'json') emitJson(io, outData);
   else io.stdout(`PR #${evaluation.prNumber} verdict=${evaluation.verdict.toUpperCase()} findings=${evaluation.findings.length}${remoteReceipt ? ` receipt=${remoteReceipt.receiptId}` : ''}\n`);
 
-  if (!evaluation.sodCompliant && !noFail) {
+  if (evaluation.verdict === 'fail' && !noFail) {
     return EXIT_CODES.SOD_VIOLATION;
   }
   return EXIT_CODES.CLEAN;

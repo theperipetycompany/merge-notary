@@ -2,7 +2,7 @@
  * Self-contained, CSP-hardened HTML pages for MergeNotary (`mergenotary.dev`).
  */
 
-import { escapeHtml, safeJsonForScript } from '../security.ts';
+import { escapeHtml, safeJsonForScript, safeUrl } from '../security.ts';
 import type { OrgRow, TransparencyLogRow, WorkerEnv } from '../types.ts';
 
 function renderShell(title: string, bodyHtml: string, showcaseSlug?: string, scriptHtml = ''): string {
@@ -132,11 +132,11 @@ export function renderLandingHtml(env: WorkerEnv, nonce: string): string {
   ).join(' ');
 
   const starterUrl = env.POLAR_STARTER_CHECKOUT_URL && !env.POLAR_STARTER_CHECKOUT_URL.includes('placeholder-')
-    ? env.POLAR_STARTER_CHECKOUT_URL
-    : '/docs#pricing';
+    ? safeUrl(env.POLAR_STARTER_CHECKOUT_URL, '/#pricing')
+    : '/#pricing';
   const growthUrl = env.POLAR_GROWTH_CHECKOUT_URL && !env.POLAR_GROWTH_CHECKOUT_URL.includes('placeholder-')
-    ? env.POLAR_GROWTH_CHECKOUT_URL
-    : '/docs#pricing';
+    ? safeUrl(env.POLAR_GROWTH_CHECKOUT_URL, '/#pricing')
+    : '/#pricing';
 
   const body = `
 <section class="card" style="background:linear-gradient(135deg,#0f172a 0%,#111827 100%);">
@@ -176,12 +176,12 @@ npx @mergenotary/cli audit --demo --json</code></pre>
     <div class="card" style="margin:0;">
       <h3>Starter — $49/mo</h3>
       <p class="muted">10 repositories, 1-year append-only Ed25519 + RFC-3161 log, SOC 2 CC8.1 RFC-8785 auditor binder.</p>
-      <a class="btn btn-primary" href="${escapeHtml(starterUrl)}">Start Starter ($49/mo)</a>
+      <a class="btn btn-primary" href="${escapeHtml(starterUrl)}" rel="noopener noreferrer">Start Starter ($49/mo)</a>
     </div>
     <div class="card" style="margin:0;">
       <h3>Growth — $199/mo</h3>
       <p class="muted">Unlimited repositories, 7-year retention, ISO 42001 / HIPAA / DORA + Vanta &amp; Drata Custom Test/Evidence sync.</p>
-      <a class="btn btn-primary" href="${escapeHtml(growthUrl)}">Start Growth ($199/mo)</a>
+      <a class="btn btn-primary" href="${escapeHtml(growthUrl)}" rel="noopener noreferrer">Start Growth ($199/mo)</a>
     </div>
   </div>
 </section>`;
@@ -220,18 +220,25 @@ export function renderDocsHtml(showcaseSlug?: string): string {
 <section class="card">
   <h1>MergeNotary Documentation</h1>
   <p class="muted">Dual attribution engine, zero-auth CLI, GitHub Marketplace Action, zero-code commit hooks, and Vanta/Drata compliance binders.</p>
-  <h2>1. Zero-Auth 90-Day Repository Audit</h2>
+  <h2 id="attribution">1. Zero-Auth 90-Day Repository Audit &amp; Dual Attribution</h2>
   <pre><code>npx @mergenotary/cli audit . --json</code></pre>
-  <h2>2. GitHub Marketplace Action</h2>
+  <p class="muted">Separates <code>deterministic_github_bot</code> attribution (workflow <code>triggering_actor</code>, issue assignments, bot-mention comments) from <code>external_or_local_agent</code> session digests.</p>
+  <h2 id="sod-rules">2. GitHub Marketplace Action &amp; SoD Rules (MN-SOD-001..006)</h2>
   <pre><code>uses: theperipetycompany/merge-notary-action@v1
 with:
   github-token: \${{ secrets.GITHUB_TOKEN }}
   fail-on-violation: 'true'</code></pre>
-  <h2>3. Opt-In Zero-Code Local Agent Commit Hooks</h2>
+  <h3 id="branch-protection">Branch Protection &amp; Admin Bypass (MN-SOD-002 / MN-SOD-003)</h3>
+  <p class="muted">Enable <code>enforce_admins</code> and require at least one independent human reviewer distinct from the AI workflow trigger actor.</p>
+  <h3 id="post-approval-tampering">Post-Approval Force-Push Detection (MN-SOD-004)</h3>
+  <p class="muted">Enable "Dismiss stale pull request approvals when new commits are pushed" so post-approval force-pushes cannot bypass review.</p>
+  <h2 id="session-digests">3. Opt-In Zero-Code Local Agent Commit Hooks (MN-SOD-006)</h2>
   <pre><code>npx @mergenotary/cli init-hooks --yes</code></pre>
   <p class="muted">Emits signed <code>mergenotary.session-digest.v1</code> JSON files containing only <code>operatorId</code>, <code>model</code>, <code>promptSha256</code>, and <code>diffSha256</code>.</p>
-  <h2>4. Offline Verification</h2>
+  <h2 id="verification">4. Offline Verification</h2>
   <pre><code>npx @mergenotary/cli verify receipt.json --jwks https://mergenotary.dev/.well-known/jwks.json --json</code></pre>
+  <h2 id="pricing">5. GitHub App &amp; Plans</h2>
+  <p class="muted">Install the read-only <a href="https://github.com/apps/mergenotary/installations/new" rel="noopener noreferrer">MergeNotary GitHub App</a> or view <a href="/#pricing">Polar.sh plans</a> (Free OSS \$0 · Starter \$49/mo · Growth \$199/mo).</p>
 </section>`;
   return renderShell('MergeNotary Docs', body, showcaseSlug);
 }

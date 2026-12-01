@@ -11,15 +11,22 @@ on:
     types: [submitted, dismissed]
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
+  pull-requests: read
+  issues: read
   actions: read
 
 jobs:
   claude:
-    if: github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')
+    if: >-
+      github.event_name == 'issue_comment' &&
+      contains(github.event.comment.body, '@claude') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - uses: anthropics/claude-code-action@v1

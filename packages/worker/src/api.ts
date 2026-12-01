@@ -16,11 +16,12 @@ import {
   CustomerPayloadRejectedError,
   evaluatePullRequestSod,
   PLAN_LIMITS,
+  randomHex,
   RawSecretDetectedError,
   redactSecrets,
   renderSodBadgeSvg,
   SecretScanLimitError,
-  verifyCanonicalPayload,
+  verifySingleSessionDigest,
 } from '../../core/src/index.ts';
 import type {
   AgentSessionDigest,
@@ -42,6 +43,7 @@ import {
   appendNotaryReceipt,
   authenticateBearerKey,
   buildOrgAuditReportFromLog,
+  computeOrgBadgeSummaryFromDb,
   getOrgById,
   getOrgBySlug,
   getReceiptFromStorage,
@@ -157,6 +159,58 @@ export function handleSecurityTxt(env: WorkerEnv): Response {
   return textResponse(body, 200, 'text/plain; charset=utf-8', 'public, max-age=3600');
 }
 
+const COMPLIANCE_ALLOWED_HOSTS: Readonly<Record<'vanta' | 'drata', readonly string[]>> = {
+  vanta: ['api.vanta.com', 'app.vanta.com'],
+  drata: ['public-api.drata.com', 'api.drata.com'],
+};
+
+function validatePrEvidenceShape(prInput: PullRequestEvidenceInput, requireHeadSha: boolean): string | null {
+  if (typeof prInput.repository !== 'string' || prInput.repository.trim().length < 3 || prInput.repository.trim().length > 160) {
+    return 'repository must be a string of 3..160 characters';
+  }
+  if (!Number.isInteger(prInput.prNumber) || prInput.prNumber < 1 || prInput.prNumber > 100_000_000) {
+    return 'prNumber must be a positive integer';
+  }
+  if (typeof prInput.prAuthor !== 'string' || prInput.prAuthor.trim().length < 1 || prInput.prAuthor.trim().length > 120) {
+    return 'prAuthor must be a non-empty string';
+  }
+  if (requireHeadSha) {
+    if (typeof prInput.headSha !== 'string' || prInput.headSha.trim().length < 7 || prInput.headSha.trim().length > 64) {
+      return 'headSha must be 7..64 characters';
+    }
+  }
+  if (prInput.reviews !== undefined && !Array.isArray(prInput.reviews)) {
+    return 'reviews must be an array';
+  }
+  if (prInput.commits !== undefined && !Array.isArray(prInput.commits)) {
+    return 'commits must be an array';
+  }
+  if (prInput.workflowRuns !== undefined && !Array.isArray(prInput.workflowRuns)) {
+    return 'workflowRuns must be an array';
+  }
+  if (prInput.timelineEvents !== undefined && !Array.isArray(prInput.timelineEvents)) {
+    return 'timelineEvents must be an array';
+  }
+  if (prInput.sessionDigests !== undefined && !Array.isArray(prInput.sessionDigests)) {
+    return 'sessionDigests must be an array';
+  }
+  return null;
+}
+
+async function enforcePreAuthRateLimit(
+  request: Request,
+  env: WorkerEnv,
+  scope: string,
+  routeDefault: number,
+): Promise<Response | null> {
+  const rlKey = await buildClientRateLimitKey(request, env, scope);
+  const rl = await checkRateLimit(env.DB, rlKey, { limit: resolveRouteRateLimit(env, routeDefault) });
+  if (!rl.allowed) {
+    return errorResponse(429, 'RATE_LIMITED', 'Rate limit exceeded', undefined, buildRateLimitHeaders(rl));
+  }
+  return null;
+}
+
 export async function handleEvaluatePreview(request: Request, env: WorkerEnv): Promise<Response> {
   const rlKey = await buildClientRateLimitKey(request, env, 'eval_preview');
   const rl = await checkRateLimit(env.DB, rlKey, { limit: resolveRouteRateLimit(env, 60) });
@@ -170,10 +224,17 @@ export async function handleEvaluatePreview(request: Request, env: WorkerEnv): P
     );
     assertZeroCustomerPayload(body, 'evaluate-preview');
     const prInput = (body.pr && typeof body.pr === 'object' ? body.pr : body) as PullRequestEvidenceInput;
-    if (!prInput.repository || !Number.isInteger(prInput.prNumber) || !prInput.prAuthor) {
-      return errorResponse(400, 'VALIDATION_ERROR', 'Provide repository, prNumber, and prAuthor', undefined, rlHeaders);
+    const shapeErr = validatePrEvidenceShape(prInput, false);
+    if (shapeErr) {
+      return errorResponse(400, 'VALIDATION_ERROR', shapeErr, undefined, rlHeaders);
     }
-    const evaluation = await evaluatePullRequestSod(prInput);
+    const normalized: PullRequestEvidenceInput = {
+      ...prInput,
+      headSha: typeof prInput.headSha === 'string' ? prInput.headSha : '0000000',
+      reviews: prInput.reviews ?? [],
+      commits: prInput.commits ?? [],
+    };
+    const evaluation = await evaluatePullRequestSod(normalized);
     return jsonResponse({ ok: true, evaluation }, 200, rlHeaders);
   } catch (err) {
     return handleFirewallOrBodyError(err, rlHeaders);
@@ -185,11 +246,8 @@ export async function handleNotarize(
   env: WorkerEnv,
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
-  const rlKey = await buildClientRateLimitKey(request, env, 'preauth_notarize');
-  const preRl = await checkRateLimit(env.DB, rlKey, { limit: resolveRouteRateLimit(env, 120) });
-  if (!preRl.allowed) {
-    return errorResponse(429, 'RATE_LIMITED', 'Rate limit exceeded', undefined, buildRateLimitHeaders(preRl));
-  }
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_notarize', 120);
+  if (blocked) return blocked;
 
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
@@ -207,15 +265,21 @@ export async function handleNotarize(
     );
     assertZeroCustomerPayload(body, 'api.v1.notarize');
     const prInput = (body.pr && typeof body.pr === 'object' ? body.pr : body) as PullRequestEvidenceInput;
-    if (!prInput.repository || !Number.isInteger(prInput.prNumber) || !prInput.headSha || !prInput.prAuthor) {
-      return errorResponse(400, 'VALIDATION_ERROR', 'Missing required PR metadata fields (repository, prNumber, headSha, prAuthor)');
+    const shapeErr = validatePrEvidenceShape(prInput, true);
+    if (shapeErr) {
+      return errorResponse(400, 'VALIDATION_ERROR', shapeErr);
     }
+    const normalized: PullRequestEvidenceInput = {
+      ...prInput,
+      reviews: prInput.reviews ?? [],
+      commits: prInput.commits ?? [],
+    };
 
-    const evaluation = await evaluatePullRequestSod(prInput);
+    const evaluation = await evaluatePullRequestSod(normalized);
     const receipt = await appendNotaryReceipt(env, {
       org,
       evaluation,
-      sessionDigests: prInput.sessionDigests,
+      sessionDigests: normalized.sessionDigests,
     });
 
     return jsonResponse(
@@ -236,6 +300,9 @@ export async function handleIngestSessionDigest(
   env: WorkerEnv,
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_digests', 120);
+  if (blocked) return blocked;
+
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
   if (!auth.scopes.includes('notarize:write')) {
@@ -248,42 +315,59 @@ export async function handleIngestSessionDigest(
 
     if (
       digest.schemaVersion !== 'mergenotary.session-digest.v1' ||
-      !digest.digestId ||
-      !digest.operatorId ||
+      typeof digest.digestId !== 'string' ||
+      digest.digestId.length < 6 ||
+      digest.digestId.length > 128 ||
+      typeof digest.operatorId !== 'string' ||
+      digest.operatorId.length < 1 ||
+      digest.operatorId.length > 120 ||
+      typeof digest.agentTool !== 'string' ||
+      digest.agentTool.length < 1 ||
+      digest.agentTool.length > 64 ||
+      typeof digest.model !== 'string' ||
+      digest.model.length < 1 ||
+      digest.model.length > 120 ||
+      typeof digest.signatureB64Url !== 'string' ||
+      digest.signatureB64Url.length < 40 ||
+      digest.signatureB64Url.length > 256 ||
+      typeof digest.keyId !== 'string' ||
+      digest.keyId.length < 1 ||
+      digest.keyId.length > 80 ||
+      typeof digest.createdAt !== 'string' ||
+      !Number.isFinite(Date.parse(digest.createdAt)) ||
+      typeof digest.promptSha256 !== 'string' ||
       !/^[0-9a-f]{64}$/i.test(digest.promptSha256) ||
-      !/^[0-9a-f]{64}$/i.test(digest.diffSha256)
+      typeof digest.diffSha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(digest.diffSha256) ||
+      (digest.commitSha !== undefined && (typeof digest.commitSha !== 'string' || digest.commitSha.length < 7 || digest.commitSha.length > 64))
     ) {
       return errorResponse(400, 'VALIDATION_ERROR', 'Invalid AgentSessionDigest payload');
     }
 
-    let sigVerified = false;
-    if (digest.publicKeyJwk && digest.signatureB64Url) {
-      const payload = {
-        schemaVersion: digest.schemaVersion,
-        digestId: digest.digestId,
-        ...(digest.repository !== undefined ? { repository: digest.repository } : {}),
-        operatorId: digest.operatorId,
-        agentTool: digest.agentTool,
-        model: digest.model,
-        promptSha256: digest.promptSha256,
-        diffSha256: digest.diffSha256,
-        ...(digest.commitSha !== undefined ? { commitSha: digest.commitSha } : {}),
-        createdAt: digest.createdAt,
-        keyId: digest.keyId,
-      };
-      sigVerified = await verifyCanonicalPayload(payload, digest.signatureB64Url, digest.publicKeyJwk);
-    }
+    const sigCheck = await verifySingleSessionDigest(digest);
 
     await env.DB.prepare(
-      `INSERT OR REPLACE INTO session_digests (
-         digest_id, org_id, repository, operator_id, agent_tool, model,
+      `INSERT INTO session_digests (
+         org_id, digest_id, repository, operator_id, agent_tool, model,
          prompt_sha256, diff_sha256, commit_sha, signature_b64url, key_id,
          signature_verified, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(org_id, digest_id) DO UPDATE SET
+         repository = excluded.repository,
+         operator_id = excluded.operator_id,
+         agent_tool = excluded.agent_tool,
+         model = excluded.model,
+         prompt_sha256 = excluded.prompt_sha256,
+         diff_sha256 = excluded.diff_sha256,
+         commit_sha = excluded.commit_sha,
+         signature_b64url = excluded.signature_b64url,
+         key_id = excluded.key_id,
+         signature_verified = excluded.signature_verified,
+         created_at = excluded.created_at`,
     )
       .bind(
-        digest.digestId,
         auth.orgId,
+        digest.digestId,
         digest.repository ?? `${auth.orgSlug}/unknown`,
         digest.operatorId,
         digest.agentTool,
@@ -293,12 +377,12 @@ export async function handleIngestSessionDigest(
         digest.commitSha ?? null,
         digest.signatureB64Url,
         digest.keyId,
-        sigVerified ? 1 : 0,
+        sigCheck.valid ? 1 : 0,
         digest.createdAt,
       )
       .run();
 
-    return jsonResponse({ ok: true, digestId: digest.digestId, signatureVerified: sigVerified }, 201);
+    return jsonResponse({ ok: true, digestId: digest.digestId, signatureVerified: sigCheck.valid }, 201);
   } catch (err) {
     return handleFirewallOrBodyError(err);
   }
@@ -310,6 +394,9 @@ export async function handleListOrgReceipts(
   orgParam: string,
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_read', 120);
+  if (blocked) return blocked;
+
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
   if (!assertTenantMatch(auth, orgParam)) return errorResponse(403, 'CROSS_TENANT_FORBIDDEN', 'Cross-tenant access denied');
@@ -334,13 +421,19 @@ export async function handleGetOrgReceipt(
   receiptId: string,
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_read', 120);
+  if (blocked) return blocked;
+
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
   if (!assertTenantMatch(auth, orgParam)) return errorResponse(403, 'CROSS_TENANT_FORBIDDEN', 'Cross-tenant access denied');
   if (!auth.scopes.includes('evidence:read')) return errorResponse(403, 'INSUFFICIENT_SCOPE', 'Missing evidence:read scope');
 
-  const found = await getReceiptFromStorage(env, auth.orgId, receiptId);
-  if (!found) return errorResponse(404, 'RECEIPT_NOT_FOUND', 'Receipt not found');
+  const org = await getOrgById(env.DB, auth.orgId);
+  if (!org) return errorResponse(404, 'ORG_NOT_FOUND', 'Organization not found');
+  const plan = PLAN_LIMITS[org.plan_tier];
+  const found = await getReceiptFromStorage(env, auth.orgId, receiptId, plan.retentionDays);
+  if (!found) return errorResponse(404, 'RECEIPT_NOT_FOUND', 'Receipt not found or outside plan retention window');
   return jsonResponse({ ok: true, logEntry: found.row, receipt: found.receipt });
 }
 
@@ -350,6 +443,9 @@ export async function handleVerifyOrgTransparencyLog(
   orgParam: string,
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_verify', 30);
+  if (blocked) return blocked;
+
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
   if (!assertTenantMatch(auth, orgParam)) return errorResponse(403, 'CROSS_TENANT_FORBIDDEN', 'Cross-tenant access denied');
@@ -365,6 +461,9 @@ export async function handleOrgEvidenceBinder(
   orgParam: string,
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_binder', 20);
+  if (blocked) return blocked;
+
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
   if (!assertTenantMatch(auth, orgParam)) return errorResponse(403, 'CROSS_TENANT_FORBIDDEN', 'Cross-tenant access denied');
@@ -428,10 +527,19 @@ export async function handleOrgComplianceIntegration(
   target: 'vanta' | 'drata' | 'sync',
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_compliance', 20);
+  if (blocked) return blocked;
+
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
   if (!assertTenantMatch(auth, orgParam)) return errorResponse(403, 'CROSS_TENANT_FORBIDDEN', 'Cross-tenant access denied');
-  if (!auth.scopes.includes('evidence:read')) return errorResponse(403, 'INSUFFICIENT_SCOPE', 'Missing evidence:read scope');
+  if (target === 'sync') {
+    if (!auth.scopes.includes('notarize:write') && !auth.scopes.includes('compliance:write')) {
+      return errorResponse(403, 'INSUFFICIENT_SCOPE', 'Missing compliance:write or notarize:write scope');
+    }
+  } else if (!auth.scopes.includes('evidence:read')) {
+    return errorResponse(403, 'INSUFFICIENT_SCOPE', 'Missing evidence:read scope');
+  }
 
   const org = await getOrgById(env.DB, auth.orgId);
   if (!org) return errorResponse(404, 'ORG_NOT_FOUND', 'Organization not found');
@@ -478,30 +586,55 @@ export async function handleOrgComplianceIntegration(
   if (target === 'vanta') return jsonResponse({ ok: true, vanta: vantaPayload });
   if (target === 'drata') return jsonResponse({ ok: true, drata: drataPayload });
 
-  // POST /compliance/sync — optionally push to configured VANTA_WEBHOOK_URL / DRATA_WEBHOOK_URL
-  const body = await readBoundedJsonObject<{ target?: 'vanta' | 'drata' | 'both'; webhookUrl?: string }>(
-    request,
-    BODY_LIMITS.apiActionBytes,
-  ).catch(() => ({ target: 'both' as const, webhookUrl: undefined }));
+  // POST /compliance/sync — strictly enforce official Vanta/Drata HTTPS hosts (prevents SSRF/outbound relay)
+  let body: { target?: 'vanta' | 'drata' | 'both'; webhookUrl?: string } = { target: 'both' };
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader !== '0') {
+    try {
+      const text = await request.text();
+      if (text.trim().length > 0) {
+        const cloneReq = new Request(request.url, { method: 'POST', body: text, headers: request.headers });
+        body = await readBoundedJsonObject<{ target?: 'vanta' | 'drata' | 'both'; webhookUrl?: string }>(
+          cloneReq,
+          BODY_LIMITS.apiActionBytes,
+        );
+      }
+    } catch (err) {
+      return handleFirewallOrBodyError(err);
+    }
+  }
 
   const syncResults: Array<{ target: 'vanta' | 'drata'; ok: boolean; status: number; detail: string }> = [];
   const targetsToSync: Array<'vanta' | 'drata'> =
     body.target === 'vanta' ? ['vanta'] : body.target === 'drata' ? ['drata'] : ['vanta', 'drata'];
 
   for (const t of targetsToSync) {
-    const destUrl = body.webhookUrl || (t === 'vanta' ? env.VANTA_WEBHOOK_URL : env.DRATA_WEBHOOK_URL);
+    const destUrl = typeof body.webhookUrl === 'string' && body.webhookUrl.trim().length > 0 ? body.webhookUrl.trim() : null;
     if (!destUrl) {
       syncResults.push({ target: t, ok: true, status: 0, detail: 'payload_prepared_no_webhook_url' });
       continue;
     }
+    const allowedHosts = COMPLIANCE_ALLOWED_HOSTS[t];
     try {
-      const resp = await safeFetch(destUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(t === 'vanta' ? vantaPayload : drataPayload),
-      });
+      const resp = await safeFetch(
+        destUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(t === 'vanta' ? vantaPayload : drataPayload),
+        },
+        { allowedHosts },
+      );
       await resp.body?.cancel().catch(() => undefined);
-      syncResults.push({ target: t, ok: resp.ok, status: resp.status, detail: resp.ok ? 'delivered' : `http_${resp.status}` });
+      const statusStr = resp.ok ? 'delivered' : `http_${resp.status}`;
+      syncResults.push({ target: t, ok: resp.ok, status: resp.status, detail: statusStr });
+      await env.DB.prepare(
+        `INSERT INTO compliance_sync_events (id, org_id, target, external_id, status, http_status, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(`sync_${randomHex(8)}`, org.id, t, binder.manifest.binderId, resp.ok ? 'delivered' : 'failed', resp.status, new Date().toISOString())
+        .run()
+        .catch(() => undefined);
     } catch (err) {
       if (err instanceof SsrfBlockedError) return errorResponse(400, err.code, err.message);
       syncResults.push({
@@ -522,6 +655,9 @@ export async function handleCreateBillingCheckout(
   orgParam: string,
   ctx?: ExecutionContextLike,
 ): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'preauth_billing', 30);
+  if (blocked) return blocked;
+
   const auth = await authenticateBearerKey(request, env.DB, env.API_KEY_PEPPER, ctx);
   if (!auth) return errorResponse(401, 'UNAUTHORIZED', 'Valid Bearer API key required');
   if (!assertTenantMatch(auth, orgParam)) return errorResponse(403, 'CROSS_TENANT_FORBIDDEN', 'Cross-tenant access denied');
@@ -571,14 +707,17 @@ export async function handleCreateBillingCheckout(
   });
 }
 
-export async function handlePublicBadgeSvg(env: WorkerEnv, slug: string): Promise<Response> {
+export async function handlePublicBadgeSvg(request: Request, env: WorkerEnv, slug: string): Promise<Response> {
+  const blocked = await enforcePreAuthRateLimit(request, env, 'public_badge', 120);
+  if (blocked) return blocked;
+
   const org = await getOrgBySlug(env.DB, slug);
   if (!org || org.trust_badge_public !== 1) {
     return svgResponse(renderSodBadgeSvg({ grade: 'unmonitored', rightLabel: 'Private / Unverified' }), 404, 'no-store');
   }
-  const report = await buildOrgAuditReportFromLog(env, org);
-  if (report.totalPrsScanned === 0) {
+  const summary = await computeOrgBadgeSummaryFromDb(env.DB, org);
+  if (summary.totalPrs === 0) {
     return svgResponse(renderSodBadgeSvg({ grade: 'unmonitored', rightLabel: 'Awaiting PRs' }), 200);
   }
-  return svgResponse(renderSodBadgeSvg({ score: report.complianceScore, grade: report.grade }), 200);
+  return svgResponse(renderSodBadgeSvg({ score: summary.score, grade: summary.grade }), 200);
 }

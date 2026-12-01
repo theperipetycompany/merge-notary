@@ -515,7 +515,11 @@ export async function verifyEvidenceBinderPackage(params: {
   const reasons: string[] = [];
   const { manifest, files, publicKeyJwk } = params;
 
-  for (const art of manifest.artifacts) {
+  if (!Array.isArray(manifest.artifacts) || manifest.artifacts.length === 0) {
+    reasons.push('EMPTY_ARTIFACT_LIST');
+  }
+
+  for (const art of manifest.artifacts ?? []) {
     const content = files.get(art.filename);
     if (content === undefined) {
       reasons.push(`MISSING_ARTIFACT:${art.filename}`);
@@ -528,22 +532,11 @@ export async function verifyEvidenceBinderPackage(params: {
     }
   }
 
-  const recomputedExportBundle = sha256Hex(
+  const recomputedBinderChain = sha256Hex(
     canonicalJson({
-      binderChainSha256: manifest.binderChainSha256,
-      artifacts: [...manifest.artifacts].sort((a, b) => compareUtf8(a.filename, b.filename)),
-    }),
-  );
-  if (!constantTimeEqual(recomputedExportBundle, manifest.exportBundleSha256)) {
-    reasons.push('EXPORT_BUNDLE_HASH_MISMATCH');
-  }
-
-  if (manifest.signatureB64Url && publicKeyJwk) {
-    const unsignedBody = {
       schemaVersion: manifest.schemaVersion,
       canonicalization: manifest.canonicalization,
       sortOrder: manifest.sortOrder,
-      algorithm: manifest.algorithm,
       binderId: manifest.binderId,
       orgId: manifest.orgId,
       repository: manifest.repository,
@@ -554,13 +547,51 @@ export async function verifyEvidenceBinderPackage(params: {
       populationSha256: manifest.populationSha256,
       evaluationsSha256: manifest.evaluationsSha256,
       findingsSha256: manifest.findingsSha256,
+    }),
+  );
+  if (!constantTimeEqual(recomputedBinderChain, manifest.binderChainSha256)) {
+    reasons.push('BINDER_CHAIN_HASH_MISMATCH');
+  }
+
+  const recomputedExportBundle = sha256Hex(
+    canonicalJson({
       binderChainSha256: manifest.binderChainSha256,
-      exportBundleSha256: manifest.exportBundleSha256,
-      artifacts: manifest.artifacts,
-      ...(manifest.keyId ? { keyId: manifest.keyId } : {}),
-    };
-    const sigOk = await verifyCanonicalPayload(unsignedBody, manifest.signatureB64Url, publicKeyJwk);
-    if (!sigOk) reasons.push('SIGNATURE_INVALID');
+      artifacts: [...(manifest.artifacts ?? [])].sort((a, b) => compareUtf8(a.filename, b.filename)),
+    }),
+  );
+  if (!constantTimeEqual(recomputedExportBundle, manifest.exportBundleSha256)) {
+    reasons.push('EXPORT_BUNDLE_HASH_MISMATCH');
+  }
+
+  if (publicKeyJwk) {
+    if (!manifest.signatureB64Url) {
+      reasons.push('MISSING_SIGNATURE');
+    } else if (publicKeyJwk.kid && manifest.keyId && publicKeyJwk.kid !== manifest.keyId) {
+      reasons.push('KEY_ID_MISMATCH');
+    } else {
+      const unsignedBody = {
+        schemaVersion: manifest.schemaVersion,
+        canonicalization: manifest.canonicalization,
+        sortOrder: manifest.sortOrder,
+        algorithm: manifest.algorithm,
+        binderId: manifest.binderId,
+        orgId: manifest.orgId,
+        repository: manifest.repository,
+        generatedAt: manifest.generatedAt,
+        sampleSeed: manifest.sampleSeed,
+        sampleSize: manifest.sampleSize,
+        populationSize: manifest.populationSize,
+        populationSha256: manifest.populationSha256,
+        evaluationsSha256: manifest.evaluationsSha256,
+        findingsSha256: manifest.findingsSha256,
+        binderChainSha256: manifest.binderChainSha256,
+        exportBundleSha256: manifest.exportBundleSha256,
+        artifacts: manifest.artifacts,
+        ...(manifest.keyId ? { keyId: manifest.keyId } : {}),
+      };
+      const sigOk = await verifyCanonicalPayload(unsignedBody, manifest.signatureB64Url, publicKeyJwk);
+      if (!sigOk) reasons.push('SIGNATURE_INVALID');
+    }
   }
 
   return { valid: reasons.length === 0, reasons };
@@ -673,11 +704,13 @@ export function renderSodBadgeSvg(params: {
     defaultRight = `SoD Fail ${score}/100`;
   }
 
-  const left = escapeXml((params.leftLabel ?? 'MergeNotary').slice(0, 32));
-  const right = escapeXml((params.rightLabel ?? defaultRight).slice(0, 32));
-  const aria = escapeXml(`${left}: ${right}`);
-  const leftW = Math.max(88, left.length * 7 + 18);
-  const rightW = Math.max(106, right.length * 7 + 20);
+  const rawLeft = (params.leftLabel ?? 'MergeNotary').slice(0, 32);
+  const rawRight = (params.rightLabel ?? defaultRight).slice(0, 32);
+  const left = escapeXml(rawLeft);
+  const right = escapeXml(rawRight);
+  const aria = escapeXml(`${rawLeft}: ${rawRight}`);
+  const leftW = Math.max(88, rawLeft.length * 7 + 18);
+  const rightW = Math.max(106, rawRight.length * 7 + 20);
   const totalW = leftW + rightW;
 
   return [

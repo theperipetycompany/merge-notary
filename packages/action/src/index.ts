@@ -19,6 +19,7 @@ import {
   evaluatePullRequestSod,
   EXIT_CODES,
   redactSecrets,
+  sanitizeMarkdownInline,
   validateOutboundUrl,
 } from '../../core/src/index.ts';
 import type {
@@ -46,6 +47,7 @@ const BOT_MENTION_TOKENS: ReadonlyArray<{ readonly token: string; readonly patte
   { token: '/codex', pattern: /(?:^|\s)\/codex\b/i },
   { token: '@copilot', pattern: /(?:^|\s)@copilot(?:\b|\[bot\])/i },
   { token: '@devin', pattern: /(?:^|\s)@devin(?:\b|\[bot\])/i },
+  { token: '@cursor', pattern: /(?:^|\s)@cursor(?:\b|\[bot\])/i },
 ];
 
 function extractBotMentionTokens(rawBody: string | undefined): string[] {
@@ -172,6 +174,7 @@ function loadContainedSessionDigests(workspaceDir: string): AgentSessionDigest[]
       const st = fs.lstatSync(f);
       if (st.isSymbolicLink() || !st.isFile() || st.size > 256 * 1024) continue;
       const parsed = JSON.parse(fs.readFileSync(f, 'utf8')) as AgentSessionDigest;
+      assertNoPrototypePollution(parsed);
       if (parsed && parsed.schemaVersion === 'mergenotary.session-digest.v1') out.push(parsed);
     } catch {
       // ignore invalid digest file
@@ -328,7 +331,7 @@ async function fetchPrInputFromGitHub(opts: {
           ? kind
           : 'other',
       ...(ev.actor?.login ? { actor: ev.actor.login, actorType: toType(ev.actor.type) } : {}),
-      ...(ev.assignee?.login ? { assignee: ev.assignee.login } : {}),
+      ...(ev.assignee?.login ? { assignee: ev.assignee.login, assigneeType: toType((ev.assignee as { type?: string }).type) } : {}),
       createdAt: ev.created_at ?? pr.created_at,
       ...(ev.commit_id ? { commitId: ev.commit_id } : {}),
     });
@@ -392,6 +395,12 @@ export async function runAction(options: ActionOptions): Promise<ActionResult> {
     prInput = options.prInputOverride;
   } else {
     if (!options.githubToken) throw new Error('github-token is required to evaluate Pull Request SoD');
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(options.repository)) {
+      throw new Error(`Invalid repository slug "${options.repository}" (expected owner/repo)`);
+    }
+    if (!Number.isInteger(options.prNumber) || options.prNumber < 1) {
+      throw new Error(`Invalid prNumber "${options.prNumber}" (expected positive integer)`);
+    }
     prInput = await fetchPrInputFromGitHub({
       repository: options.repository,
       prNumber: options.prNumber,
@@ -448,17 +457,20 @@ export async function runAction(options: ActionOptions): Promise<ActionResult> {
   const deterministicCount = evaluation.findings.filter((f) => f.track === 'deterministic_github_bot').length;
   const externalCount = evaluation.findings.filter((f) => f.track === 'external_or_local_agent').length;
 
+  const cleanSingleLine = (v: string): string => redactSecrets(v).replace(/[\r\n\u0000-\u001F\u007F]+/g, ' ').trim();
+  const safeMd = (v: string): string => redactSecrets(sanitizeMarkdownInline(v));
+
   const outputs: Record<string, string> = {
     'sod-status': evaluation.verdict,
     'sod-compliant': String(evaluation.sodCompliant),
     'attribution-track': evaluation.track,
-    'trigger-actor': evaluation.triggerActor ?? '',
-    'independent-approvers': evaluation.independentApprovers.join(','),
+    'trigger-actor': cleanSingleLine(evaluation.triggerActor ?? ''),
+    'independent-approvers': evaluation.independentApprovers.map(cleanSingleLine).join(','),
     'finding-count': String(evaluation.findings.length),
     'deterministic-bot-findings': String(deterministicCount),
     'external-agent-findings': String(externalCount),
     'receipt-path': receiptRel,
-    'receipt-id': receipt?.receiptId ?? '',
+    'receipt-id': cleanSingleLine(receipt?.receiptId ?? ''),
     notarized: String(notarized),
   };
 
@@ -467,20 +479,21 @@ export async function runAction(options: ActionOptions): Promise<ActionResult> {
   }
 
   if (options.githubStepSummaryPath) {
+    const safeApprovers = evaluation.independentApprovers.map(safeMd).join(', ') || '_none_';
     const summaryLines = [
       `## MergeNotary AI-PR Segregation-of-Duties — PR #${evaluation.prNumber}`,
       '',
       `- **Verdict**: \`${evaluation.verdict.toUpperCase()}\` (Compliant: \`${evaluation.sodCompliant}\`)`,
       `- **Attribution Track**: \`${evaluation.track}\` (Confidence: \`${evaluation.confidence}\`)`,
-      `- **PR Author**: \`${evaluation.prAuthor}\` · **Trigger Actor**: \`${evaluation.triggerActor ?? 'unresolved'}\` (${evaluation.triggerAttributionSource})`,
-      `- **Independent Approvers at Head SHA**: ${evaluation.independentApprovers.join(', ') || '_none_'}`,
-      `- **External Notary Receipt**: ${receipt ? `\`${receipt.receiptId}\` (Ed25519 + RFC-3161=${receipt.rfc3161Timestamped})` : '_local evaluation only_'}`,
+      `- **PR Author**: \`${safeMd(evaluation.prAuthor)}\` · **Trigger Actor**: \`${safeMd(evaluation.triggerActor ?? 'unresolved')}\` (${safeMd(evaluation.triggerAttributionSource)})`,
+      `- **Independent Approvers at Head SHA**: ${safeApprovers}`,
+      `- **External Notary Receipt**: ${receipt ? `\`${safeMd(receipt.receiptId)}\` (Ed25519 + RFC-3161=${receipt.rfc3161Timestamped})` : '_local evaluation only_'}`,
       '',
     ];
     if (evaluation.findings.length > 0) {
       summaryLines.push('### Findings');
       for (const f of evaluation.findings) {
-        summaryLines.push(`- **${f.severity.toUpperCase()}** \`${f.ruleId}\` (\`${f.track}\`): ${f.title}`);
+        summaryLines.push(`- **${f.severity.toUpperCase()}** \`${f.ruleId}\` (\`${f.track}\`): ${safeMd(f.title)}`);
       }
       summaryLines.push('');
     }
@@ -499,7 +512,8 @@ export async function runAction(options: ActionOptions): Promise<ActionResult> {
 function readInput(name: string, fallback = ''): string {
   const upper = name.toUpperCase();
   const v = process.env[`INPUT_${upper}`] ?? process.env[`INPUT_${upper.replace(/-/g, '_')}`];
-  return v !== undefined && v !== '' ? v : fallback;
+  const trimmed = v?.trim();
+  return trimmed !== undefined && trimmed !== '' ? trimmed : fallback;
 }
 
 function isDirectExecution(): boolean {

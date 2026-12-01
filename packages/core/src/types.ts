@@ -173,6 +173,7 @@ export interface PrTimelineEventMetadata {
   readonly actor?: string;
   readonly actorType?: ActorType;
   readonly assignee?: string;
+  readonly assigneeType?: ActorType;
   readonly createdAt: string;
   readonly commitId?: string;
 }

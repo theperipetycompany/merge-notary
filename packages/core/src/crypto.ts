@@ -412,19 +412,30 @@ export interface HashedApiKey {
   readonly prefix: string;
 }
 
-export async function hashApiKey(rawKey: string, salt?: string): Promise<HashedApiKey> {
+export async function hashApiKey(rawKey: string, salt?: string, pepper?: string): Promise<HashedApiKey> {
   if (!rawKey || rawKey.length < 16) throw new TypeError('API key must be at least 16 characters');
   const effectiveSalt = salt ?? randomHex(16);
   if (effectiveSalt.length < 32 || effectiveSalt.length > 128) {
     throw new TypeError('API key salt must be between 32 and 128 characters');
   }
-  const hashHex = await sha256HexAsync(`${effectiveSalt}:${rawKey}`);
-  return { hashHex, salt: effectiveSalt, prefix: rawKey.slice(0, Math.min(12, rawKey.length)) };
+  const effectivePepper = (pepper ?? '').trim();
+  const hashHex = effectivePepper.length >= 8
+    ? await hmacSha256Hex(effectivePepper, `${effectiveSalt}:${rawKey}`)
+    : await sha256HexAsync(`${effectiveSalt}:${rawKey}`);
+  return { hashHex, salt: effectiveSalt, prefix: rawKey.slice(0, Math.min(16, rawKey.length)) };
 }
 
-export async function verifyApiKey(rawKey: string, salt: string, expectedHashHex: string): Promise<boolean> {
+export async function verifyApiKey(
+  rawKey: string,
+  salt: string,
+  expectedHashHex: string,
+  pepper?: string,
+): Promise<boolean> {
   if (!rawKey || !salt || !/^[0-9a-fA-F]{64}$/.test(expectedHashHex)) return false;
-  const computed = await sha256HexAsync(`${salt}:${rawKey}`);
+  const effectivePepper = (pepper ?? '').trim();
+  const computed = effectivePepper.length >= 8
+    ? await hmacSha256Hex(effectivePepper, `${salt}:${rawKey}`)
+    : await sha256HexAsync(`${salt}:${rawKey}`);
   return constantTimeEqualAsync(computed, expectedHashHex.toLowerCase());
 }
 
@@ -585,13 +596,30 @@ export async function verifyCanonicalPayload(
  * Builds an ASN.1 DER RFC 3161 `TimeStampReq` for a 32-byte SHA-256 hex digest
  * (OID 2.16.840.1.101.3.4.2.1, version 1, certReq = TRUE).
  */
-export function buildRfc3161RequestDer(sha256DigestHex: string): Uint8Array {
+export function buildRfc3161RequestDer(sha256DigestHex: string, nonceBytes?: Uint8Array): Uint8Array {
   const digest = hexToBytes(sha256DigestHex);
   if (digest.byteLength !== 32) {
     throw new Error(`Expected 32-byte SHA-256 digest, got ${digest.byteLength} bytes`);
   }
-  const prefix = new Uint8Array([
-    0x30, 0x39, // SEQUENCE (57 bytes)
+  const rawNonce = nonceBytes ?? globalThis.crypto.getRandomValues(new Uint8Array(8));
+  // Ensure positive DER INTEGER (prefix 0x00 if MSB is set, strip redundant leading 0x00)
+  let start = 0;
+  while (start < rawNonce.length - 1 && rawNonce[start] === 0 && (rawNonce[start + 1]! & 0x80) === 0) {
+    start += 1;
+  }
+  const trimmedNonce = rawNonce.subarray(start);
+  const needsZeroPrefix = (trimmedNonce[0]! & 0x80) !== 0;
+  const nonceDer = new Uint8Array(2 + trimmedNonce.length + (needsZeroPrefix ? 1 : 0));
+  nonceDer[0] = 0x02; // INTEGER
+  nonceDer[1] = trimmedNonce.length + (needsZeroPrefix ? 1 : 0);
+  if (needsZeroPrefix) {
+    nonceDer[2] = 0x00;
+    nonceDer.set(trimmedNonce, 3);
+  } else {
+    nonceDer.set(trimmedNonce, 2);
+  }
+
+  const versionAndImprintHeader = new Uint8Array([
     0x02, 0x01, 0x01, // INTEGER 1 (version)
     0x30, 0x31, // SEQUENCE (49 bytes) MessageImprint
     0x30, 0x0d, // SEQUENCE (13 bytes) AlgorithmIdentifier
@@ -599,11 +627,19 @@ export function buildRfc3161RequestDer(sha256DigestHex: string): Uint8Array {
     0x05, 0x00, // NULL
     0x04, 0x20, // OCTET STRING (32 bytes)
   ]);
-  const suffix = new Uint8Array([0x01, 0x01, 0xff]); // BOOLEAN TRUE (certReq)
-  const out = new Uint8Array(prefix.length + digest.length + suffix.length);
-  out.set(prefix, 0);
-  out.set(digest, prefix.length);
-  out.set(suffix, prefix.length + digest.length);
+  const certReq = new Uint8Array([0x01, 0x01, 0xff]); // BOOLEAN TRUE (certReq)
+  const bodyLen = versionAndImprintHeader.length + digest.length + nonceDer.length + certReq.length;
+  const out = new Uint8Array(2 + bodyLen);
+  out[0] = 0x30; // SEQUENCE
+  out[1] = bodyLen;
+  let offset = 2;
+  out.set(versionAndImprintHeader, offset);
+  offset += versionAndImprintHeader.length;
+  out.set(digest, offset);
+  offset += digest.length;
+  out.set(nonceDer, offset);
+  offset += nonceDer.length;
+  out.set(certReq, offset);
   return out;
 }
 
@@ -630,8 +666,14 @@ function readDerNode(bytes: Uint8Array, offset: number, limit = bytes.length): D
     if (octets === 0 || octets > 4 || offset + 2 + octets > limit) {
       throw new Error('Invalid ASN.1 DER length encoding');
     }
+    if (bytes[offset + 2] === 0x00) {
+      throw new Error('Non-canonical ASN.1 DER length (leading zero octet)');
+    }
     for (let i = 0; i < octets; i++) {
-      len = (len << 8) | bytes[offset + 2 + i]!;
+      len = len * 256 + bytes[offset + 2 + i]!;
+    }
+    if (len < 128) {
+      throw new Error('Non-canonical ASN.1 DER long-form length for value < 128');
     }
     headerLen = 2 + octets;
   }
@@ -732,11 +774,16 @@ export function parseRfc3161ResponseDer(tokenBase64: string): Rfc3161ParsedRespo
       }
 
       for (let i = topChildren[1]!.contentStart; i + 17 <= bytes.length; i++) {
-        if (bytes[i] === 0x18 && bytes[i + 1] === 0x0f && i + 17 <= bytes.length) {
-          const gt = bytesToUtf8(bytes.subarray(i + 2, i + 17));
-          if (/^\d{14}Z$/.test(gt)) {
-            genTime = `${gt.slice(0, 4)}-${gt.slice(4, 6)}-${gt.slice(6, 8)}T${gt.slice(8, 10)}:${gt.slice(10, 12)}:${gt.slice(12, 14)}Z`;
-            break;
+        if (bytes[i] === 0x18) {
+          const gtLen = bytes[i + 1]!;
+          if (gtLen >= 15 && gtLen <= 25 && i + 2 + gtLen <= bytes.length) {
+            const gt = bytesToUtf8(bytes.subarray(i + 2, i + 2 + gtLen));
+            const gtMatch = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d{1,9}))?Z$/.exec(gt);
+            if (gtMatch) {
+              const frac = gtMatch[7] ? `.${gtMatch[7]}` : '';
+              genTime = `${gtMatch[1]}-${gtMatch[2]}-${gtMatch[3]}T${gtMatch[4]}:${gtMatch[5]}:${gtMatch[6]}${frac}Z`;
+              break;
+            }
           }
         }
       }
@@ -773,10 +820,14 @@ export function verifyRfc3161ResponseAgainstDigest(
   if (!parsed.granted || !parsed.hasTimeStampToken) {
     return { valid: false, parsed, reason: parsed.reason ?? 'RFC-3161 token not granted' };
   }
-  if (
-    parsed.embeddedDigestSha256 &&
-    !constantTimeEqual(parsed.embeddedDigestSha256.toLowerCase(), expectedSha256Hex.toLowerCase())
-  ) {
+  if (!parsed.embeddedDigestSha256) {
+    return {
+      valid: false,
+      parsed,
+      reason: 'RFC-3161 token is missing a verifiable SHA-256 messageImprint',
+    };
+  }
+  if (!constantTimeEqual(parsed.embeddedDigestSha256.toLowerCase(), expectedSha256Hex.toLowerCase())) {
     return {
       valid: false,
       parsed,

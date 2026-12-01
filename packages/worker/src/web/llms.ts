@@ -10,12 +10,13 @@ export const LLMS_TXT_CONTENT = `# MergeNotary (mergenotary.dev)
 
 ## Verified Package & Action Identifiers
 - npm CLI (MIT, zero dependencies): \`@mergenotary/cli\` (binary: \`mergenotary\`)
-  - Zero-auth 90-day repo audit: \`npx @mergenotary/cli audit . --json\` (or \`npx mergenotary audit . --json\`)
-  - Offline demo audit: \`npx mergenotary audit --demo --json\`
-  - Offline receipt verification: \`npx mergenotary verify <receipt.json> --jwks https://mergenotary.dev/.well-known/jwks.json\`
-  - Zero-code local agent hooks: \`npx mergenotary init-hooks --yes\`
-  - Auditor binder export: \`npx mergenotary binder --input <audit.json> --out-dir ./mergenotary-binder --json\`
+  - Zero-auth 90-day repo audit: \`npx @mergenotary/cli audit . --json\`
+  - Offline demo audit: \`npx @mergenotary/cli audit --demo --json\`
+  - Offline receipt verification: \`npx @mergenotary/cli verify <receipt.json> --jwks https://mergenotary.dev/.well-known/jwks.json\`
+  - Zero-code local agent hooks: \`npx @mergenotary/cli init-hooks --yes\`
+  - Auditor binder export: \`npx @mergenotary/cli binder --input <audit.json> --out-dir ./mergenotary-binder --json\`
 - GitHub Marketplace Action: \`theperipetycompany/merge-notary-action@v1\` (Node 24, zero dependencies)
+- GitHub App: \`https://github.com/apps/mergenotary\` (read-only \`Actions\` & \`Pull requests\`, zero \`Contents\` access)
 
 ## CLI AX Contract & Exit Codes
 - Auto-JSON on non-TTY stdout (\`!process.stdout.isTTY\`) and \`--json\`.
@@ -31,11 +32,16 @@ export const LLMS_TXT_CONTENT = `# MergeNotary (mergenotary.dev)
 - MergeNotary NEVER ingests source code, unified git diffs, raw prompts, raw PR/comment bodies, raw secrets, or plaintext emails. Hosted endpoints reject forbidden content with HTTP \`422\`.
 
 ## Hosted API & Compliance Moat
+- Health & status: \`GET /api/health\`
 - Public Ed25519 JWKS: \`GET /.well-known/jwks.json\`
 - Stateless preview evaluator: \`POST /api/v1/evaluate-preview\`
 - Notarize PR to append-only Ed25519 + RFC-3161 TSA transparency log: \`POST /api/v1/notarize\`
+- Ingest signed local agent session digest: \`POST /api/v1/session-digests\`
+- List & fetch org receipts: \`GET /api/v1/orgs/:org/receipts\`, \`GET /api/v1/orgs/:org/receipts/:id\`
+- Verify org transparency log hash chain: \`GET /api/v1/orgs/:org/transparency-log/verify\`
 - Deterministic RFC-8785 6-artifact auditor binder: \`GET /api/v1/orgs/:org/evidence-binder\`
 - Vanta Custom Test & Drata Custom Evidence sync: \`GET /api/v1/orgs/:org/compliance/vanta\`, \`/drata\`, \`POST /api/v1/orgs/:org/compliance/sync\`
+- Public Trust Portal & SVG Badge (opt-in): \`GET /trust/:slug\`, \`GET /badge/:slug.svg\`
 
 ## Pricing (Polar.sh)
 - Free OSS: $0/mo — MIT CLI & Action + 1 repo (30-day external witness)
@@ -50,22 +56,24 @@ description: Audit AI-generated PRs for SOC 2 CC8.1 / ISO 27001 A.8.32 self-appr
 
 # MergeNotary (\`soc2-ai-pr-notary\`)
 
-Use MergeNotary whenever a repository uses AI coding agents (\`claude-code-action\`, \`codex-action\`, Copilot, Devin, Cursor, local Claude Code/Codex) and needs SOC 2 CC8.1, ISO 27001 A.8.32, ISO 42001, HIPAA, or DORA Segregation-of-Duties (SoD) verification.
+Use MergeNotary whenever a repository uses AI coding agents (\`claude-code-action\`, \`codex-action\`, Copilot, Devin, Cursor, local Claude Code/Codex) and needs SOC 2 CC8.1, ISO 27001 A.8.32, ISO 42001, HIPAA, or DORA Segregation-of-Duties (SoD) proof.
 
-## Step 1 — Run Zero-Auth 90-Day Audit Locally
-Execute the CLI using existing \`GITHUB_TOKEN\` or \`gh\` auth before any signup:
+## Why GitHub Branch Protection Fails Silently
+When Human A triggers \`claude-code-action[bot]\`, \`codex-action[bot]\`, or Copilot to open a PR and Human A approves it, GitHub Branch Protection checks \`approver (Human A) != author (bot)\` and passes — creating a silent self-approval violation in Vanta/Drata.
+
+## Step 1 — Zero-Auth 90-Day Audit (No Signup Required)
+Run immediately using existing \`GITHUB_TOKEN\` or \`gh\` CLI auth:
 
 \`\`\`bash
 npx @mergenotary/cli audit . --json
-# Or test immediately offline:
+# Or test offline immediately:
 npx @mergenotary/cli audit --demo --json
 \`\`\`
 
-- Exit \`0\`: Clean SoD compliance.
-- Exit \`5\`: SoD violation(s) found. Inspect \`deterministicBotFindings\` (\`MN-SOD-001\`..\`005\`) separately from \`externalLocalAgentFindings\` (\`MN-SOD-006\`).
-- Exit \`4\`: Missing GitHub token — authenticate via \`gh auth login\` or export \`GITHUB_TOKEN\`.
+- **Exit codes:** \`0\` clean, \`5\` SoD violation(s) found, \`4\` missing GitHub auth, \`2\` usage/firewall error, \`3\` not found, \`10\` dry-run pass.
+- Inspect \`deterministicBotFindings\` (\`MN-SOD-001\`..\`005\`) separately from \`externalLocalAgentFindings\` (\`MN-SOD-006\`).
 
-## Step 2 — Wire PR Merge Gate in GitHub Actions
+## Step 2 — Enforce Merge Gate via \`merge-notary-action\`
 Add \`.github/workflows/mergenotary.yml\`:
 
 \`\`\`yaml
@@ -82,7 +90,7 @@ permissions:
   actions: read
 
 jobs:
-  sod-notary:
+  mergenotary:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,15 +103,15 @@ jobs:
           # api-key: \${{ secrets.MERGENOTARY_API_KEY }}
 \`\`\`
 
-## Step 3 — Optional Zero-Code Local Agent Hooks
-For local Claude Code, Codex CLI, or Cursor sessions, install opt-in commit hooks that emit signed \`mergenotary.session-digest.v1\` hashes (\`operatorId\`, \`model\`, \`promptSha256\`, \`diffSha256\`) with zero source code or prompt egress:
+## Step 3 — Zero-Code Commit Hooks for Local / External Agents
+Install opt-in MIT commit hooks emitting signed \`mergenotary.session-digest.v1\` digests (\`operatorId\`, \`model\`, \`promptSha256\`, \`diffSha256\`) with zero source code or prompt egress:
 
 \`\`\`bash
 npx @mergenotary/cli init-hooks --yes
 \`\`\`
 
-## Step 4 — Offline Auditor Verification
-Verify any notarized receipt offline against MergeNotary's public JWKS:
+## Step 4 — Verify Receipts Offline
+Verify any receipt against MergeNotary's public Ed25519 JWKS:
 
 \`\`\`bash
 npx @mergenotary/cli verify mergenotary-receipt.json --jwks https://mergenotary.dev/.well-known/jwks.json --json

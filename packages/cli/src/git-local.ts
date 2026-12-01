@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  assertNoPrototypePollution,
   generateEd25519KeyPair,
   sha256Hex,
 } from '../../core/src/index.ts';
@@ -232,7 +233,13 @@ export function buildPrepareCommitMsgHookScript(): string {
     'if grep -q "^MergeNotary-Agent:" "$MSG_FILE" 2>/dev/null; then exit 0; fi',
     'OPERATOR="${MERGENOTARY_OPERATOR:-$(git config user.name 2>/dev/null || echo local-operator)}"',
     'MODEL="${MERGENOTARY_MODEL:-unspecified}"',
-    'DIFF_HASH="$(git diff --cached --no-ext-diff 2>/dev/null | shasum -a 256 | awk "{print \\$1}")"',
+    'if command -v sha256sum >/dev/null 2>&1; then',
+    '  DIFF_HASH="$(git diff --cached --no-ext-diff 2>/dev/null | sha256sum | awk \'{print $1}\')"',
+    'elif command -v shasum >/dev/null 2>&1; then',
+    '  DIFF_HASH="$(git diff --cached --no-ext-diff 2>/dev/null | shasum -a 256 | awk \'{print $1}\')"',
+    'else',
+    '  DIFF_HASH=""',
+    'fi',
     '[ -z "$DIFF_HASH" ] && DIFF_HASH="' + '0'.repeat(64) + '"',
     'PROMPT_HASH="${MERGENOTARY_PROMPT_SHA256:-' + '0'.repeat(64) + '}"',
     '{',
@@ -261,8 +268,15 @@ export function buildPostCommitHookScript(): string {
     'if [ -z "$AGENT" ]; then exit 0; fi',
     'COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || true)"',
     '[ -z "$COMMIT_SHA" ] && exit 0',
+    'DIFF_HASH="$(git log -1 --pretty=%B "$COMMIT_SHA" 2>/dev/null | awk -F": " \'/^MergeNotary-Diff-SHA256:/ {print $2; exit}\')"',
+    'PROMPT_HASH="$(git log -1 --pretty=%B "$COMMIT_SHA" 2>/dev/null | awk -F": " \'/^MergeNotary-Prompt-SHA256:/ {print $2; exit}\')"',
+    'EXTRA_ARGS=""',
+    '[ -n "$DIFF_HASH" ] && EXTRA_ARGS="$EXTRA_ARGS --diff-hash $DIFF_HASH"',
+    '[ -n "$PROMPT_HASH" ] && EXTRA_ARGS="$EXTRA_ARGS --prompt-hash $PROMPT_HASH"',
     'if command -v mergenotary >/dev/null 2>&1; then',
-    '  mergenotary hook record --commit "$COMMIT_SHA" --agent "$AGENT" --quiet >/dev/null 2>&1 || true',
+    '  mergenotary hook record --commit "$COMMIT_SHA" --agent "$AGENT" $EXTRA_ARGS --quiet >/dev/null 2>&1 || true',
+    'elif command -v npx >/dev/null 2>&1; then',
+    '  npx --no-install @mergenotary/cli hook record --commit "$COMMIT_SHA" --agent "$AGENT" $EXTRA_ARGS --quiet >/dev/null 2>&1 || true',
     'fi',
     '',
   ].join('\n');
@@ -277,6 +291,7 @@ export function loadLocalSessionDigests(gitRoot: string): AgentSessionDigest[] {
     try {
       const raw = readBoundedFile(path.join(digestsDir, entry.name), 256 * 1024);
       const parsed = JSON.parse(raw) as AgentSessionDigest;
+      assertNoPrototypePollution(parsed);
       if (parsed && parsed.schemaVersion === 'mergenotary.session-digest.v1') {
         out.push(parsed);
       }
