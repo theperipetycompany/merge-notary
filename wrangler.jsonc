@@ -1,0 +1,54 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "merge-notary",
+  "main": "packages/worker/src/index.ts",
+  "compatibility_date": "2026-11-30",
+  "compatibility_flags": ["nodejs_compat"],
+  "routes": [
+    { "pattern": "mergenotary.dev", "custom_domain": true },
+    { "pattern": "www.mergenotary.dev", "custom_domain": true }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    }
+  },
+  "triggers": {
+    // Every 6 hours & daily 03:00 UTC: prune expired rate_limits / webhook_deliveries / admin_sessions,
+    // verify D1 liveness, Ed25519 signing, HTTP 422 payload firewall, and transparency log hash chain.
+    "crons": ["0 */6 * * *", "0 3 * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "merge-notary-db",
+      "database_id": "36f0bc9c-76fd-458c-a271-5f3b2fbf8038",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACTS",
+      "bucket_name": "merge-notary-artifacts"
+    }
+  ],
+  "vars": {
+    "APP_BASE_URL": "https://mergenotary.dev",
+    "PERSEUS_ADMIN_URL": "https://theperipetycompany.com/perseus",
+    "GITHUB_APP_INSTALL_URL": "https://github.com/apps/merge-notary/installations/new",
+    "ED25519_KEY_ID": "mergenotary-v1",
+    "SECURITY_TXT_EXPIRES": "2027-11-30T00:00:00Z",
+    "TSA_URL": "https://freetsa.org/tsr",
+    "RATE_LIMIT_MAX_PER_MIN": "60",
+    "MAX_PAYLOAD_BYTES": "1048576",
+    "PUBLIC_SHOWCASE_ORG_SLUG": "acme-ai-eng",
+    "POLAR_STARTER_CHECKOUT_URL": "https://buy.polar.sh/polar_cl_djgJTG6LiqBMF4DIxgjnQKlXeelUgIW0NxzG63sWHVm",
+    "POLAR_GROWTH_CHECKOUT_URL": "https://buy.polar.sh/polar_cl_1mg2uQ892EoSE7831zZDHBGEktzPuFw7TYobN37qBet"
+  }
+}

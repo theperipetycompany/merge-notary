@@ -1,0 +1,31 @@
+{
+  "name": "@mergenotary/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Zero-auth MIT CLI for AI-PR Segregation-of-Duties (SoD) auditing, offline Ed25519 + RFC-3161 receipt verification, and zero-code agent session digest hooks.",
+  "homepage": "https://mergenotary.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/theperipetycompany/merge-notary.git",
+    "directory": "packages/cli"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "bin": {
+    "mergenotary": "./dist/bin.mjs"
+  },
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./cli": "./dist/cli.mjs",
+    "./demo-data": "./dist/demo-data.mjs",
+    "./git-local": "./dist/git-local.mjs",
+    "./github-audit": "./dist/github-audit.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

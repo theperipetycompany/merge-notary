@@ -1,0 +1,30 @@
+# MergeNotary (mergenotary.dev)
+
+> Git-Native AI-PR Segregation-of-Duties (SoD) & External Ed25519 + RFC-3161 Cryptographic Notary.
+
+## Verified Packages & Actions
+- npm CLI (MIT, zero dependencies): `@mergenotary/cli` (binary: `mergenotary`)
+  - Zero-auth 90-day repo audit: `npx @mergenotary/cli audit . --json` (or `npx mergenotary audit . --json`)
+  - Offline demo audit: `npx mergenotary audit --demo --json`
+  - Offline receipt verification: `npx mergenotary verify <receipt.json> --jwks https://mergenotary.dev/.well-known/jwks.json`
+  - Zero-code local agent hooks: `npx mergenotary init-hooks --yes`
+  - Auditor binder export: `npx mergenotary binder --input <audit.json> --out-dir ./mergenotary-binder --json`
+- GitHub Marketplace Action: `theperipetycompany/merge-notary-action@v1` (Node 24, zero dependencies)
+
+## CLI AX Contract & Semantic Exit Codes
+- Auto-JSON when `!process.stdout.isTTY` or `--json`.
+- Strict `stdout` (JSON) vs `stderr` (human diagnostics); 100% non-interactive (`--yes`, `--no-interactive`).
+- `--dry-run` exits with `10`.
+- Exit codes: `0` clean, `1` error/verification failed, `2` usage/firewall error, `3` not found, `4` auth required, `5` SoD violation detected, `10` dry-run pass.
+
+## Zero-Customer-PII / Zero-Code Invariant (HTTP 422)
+- Never ingests source code, git diffs, raw prompts, raw PR bodies, raw secrets, or plaintext emails.
+- Hosted endpoints enforce an `HTTP 422` payload firewall.
+
+## Hosted Endpoints & Pricing (Polar.sh)
+- `GET /.well-known/jwks.json` (Ed25519 public JWKS)
+- `POST /api/v1/evaluate-preview` (stateless PR evaluation preview)
+- `POST /api/v1/notarize` (append-only Ed25519 + RFC-3161 transparency log)
+- `GET /api/v1/orgs/:org/evidence-binder` (deterministic RFC-8785 6-artifact binder)
+- `GET /api/v1/orgs/:org/compliance/vanta` & `/drata`, `POST /api/v1/orgs/:org/compliance/sync`
+- Free OSS ($0/mo, 1 repo / 30d) · Starter ($49/mo, 10 repos / 1-yr / SOC 2 binder) · Growth ($199/mo, unlimited repos / 7-yr / ISO 42001, HIPAA, DORA + Vanta/Drata sync)

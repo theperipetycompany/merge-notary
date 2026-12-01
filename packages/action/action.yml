@@ -1,0 +1,64 @@
+name: 'MergeNotary AI-PR SoD Gate & Cryptographic Notary'
+description: 'Catch AI-PR self-approval loopholes (claude-code-action, codex-action, Copilot) and notarize SoD evidence with Ed25519 + RFC-3161.'
+author: 'The Peripety Company'
+branding:
+  icon: 'shield'
+  color: 'purple'
+
+inputs:
+  github-token:
+    description: 'GitHub token (defaults to github.token) used strictly read-only to correlate workflow triggering_actor, reviews, commits, and timeline events.'
+    required: false
+    default: ''
+  fail-on-violation:
+    description: 'Fail the check when a critical or high AI-PR Segregation-of-Duties violation is detected (true | false).'
+    required: false
+    default: 'true'
+  strict-bot-attribution:
+    description: 'Fail on unattributed bot PRs (MN-SOD-005) when no deterministic trigger actor can be resolved.'
+    required: false
+    default: 'false'
+  receipt-output:
+    description: 'Workspace-relative path where the metadata-only evaluation / notary receipt JSON is written.'
+    required: false
+    default: 'mergenotary-receipt.json'
+  notary-url:
+    description: 'Optional MergeNotary API base URL (e.g. https://mergenotary.dev) for external Ed25519 + RFC-3161 transparency log notarization. Zero source code, diffs, or secrets ever leave the runner.'
+    required: false
+    default: ''
+  api-key:
+    description: 'Optional MergeNotary Bearer API key for hosted transparency log notarization.'
+    required: false
+    default: ''
+  pr-number:
+    description: 'Optional explicit PR number override (defaults to pull_request.number in GITHUB_EVENT_PATH).'
+    required: false
+    default: ''
+
+outputs:
+  sod-status:
+    description: 'Evaluation verdict: pass | warning | fail.'
+  sod-compliant:
+    description: 'Whether the PR passed AI-PR SoD controls (true | false).'
+  attribution-track:
+    description: 'Attribution track: deterministic_github_bot | external_or_local_agent | human_governance.'
+  trigger-actor:
+    description: 'Resolved human trigger actor or empty string if unresolved.'
+  independent-approvers:
+    description: 'Comma-separated list of valid independent human approvers at head SHA.'
+  finding-count:
+    description: 'Total number of SoD findings.'
+  deterministic-bot-findings:
+    description: 'Number of findings in the deterministic GitHub-bot track.'
+  external-agent-findings:
+    description: 'Number of findings in the external-UI / local agent track.'
+  receipt-path:
+    description: 'Workspace-relative path to the written receipt/evaluation JSON.'
+  receipt-id:
+    description: 'External transparency log receipt ID if notarized remotely.'
+  notarized:
+    description: 'Whether metadata-only receipt was notarized on external transparency log (true | false).'
+
+runs:
+  using: 'node24'
+  main: 'dist/index.mjs'

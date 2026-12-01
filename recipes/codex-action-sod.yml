@@ -1,0 +1,29 @@
+# Starter Recipe: OpenAI Codex Action + MergeNotary SoD Merge Gate
+# Catches `trigger_actor == approver_actor` and post-approval force-pushes on `codex-action[bot]` PRs.
+name: Codex Action + MergeNotary SoD Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+jobs:
+  mergenotary-sod-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce Codex PR Segregation of Duties
+        uses: theperipetycompany/merge-notary-action@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fail-on-violation: 'true'
+          strict-bot-attribution: 'true'
+          # Optional external Ed25519 + RFC-3161 transparency log:
+          # notary-url: https://mergenotary.dev
+          # api-key: ${{ secrets.MERGENOTARY_API_KEY }}

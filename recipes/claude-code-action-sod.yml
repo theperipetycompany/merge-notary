@@ -1,0 +1,45 @@
+# Starter Recipe: Claude Code Action + MergeNotary SoD Merge Gate
+# Prevents `trigger_actor == approver_actor` self-approval violations on `claude-code-action[bot]` PRs.
+name: Claude Code + MergeNotary SoD Gate
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
+jobs:
+  claude:
+    if: github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+
+  mergenotary-sod-gate:
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce AI-PR Segregation of Duties & Notarize
+        uses: theperipetycompany/merge-notary-action@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fail-on-violation: 'true'
+          # Optional external Ed25519 + RFC-3161 transparency log:
+          # notary-url: https://mergenotary.dev
+          # api-key: ${{ secrets.MERGENOTARY_API_KEY }}

@@ -1,0 +1,18 @@
+{
+  "name": "@mergenotary/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {},
+  "devDependencies": {},
+  "exports": {
+    ".": "./src/index.ts",
+    "./types": "./src/types.ts",
+    "./crypto": "./src/crypto.ts",
+    "./payload-firewall": "./src/payload-firewall.ts",
+    "./security-utils": "./src/security-utils.ts",
+    "./attribution": "./src/attribution.ts",
+    "./receipt": "./src/receipt.ts",
+    "./binder": "./src/binder.ts"
+  }
+}

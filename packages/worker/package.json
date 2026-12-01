@@ -1,0 +1,12 @@
+{
+  "name": "@mergenotary/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {},
+  "devDependencies": {},
+  "exports": {
+    ".": "./src/index.ts",
+    "./node-sqlite-adapter": "./src/node-sqlite-adapter.ts"
+  }
+}
