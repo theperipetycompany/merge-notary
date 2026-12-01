@@ -41,7 +41,7 @@
   "vars": {
     "APP_BASE_URL": "https://mergenotary.dev",
     "PERSEUS_ADMIN_URL": "https://theperipetycompany.com/perseus",
-    "GITHUB_APP_INSTALL_URL": "https://github.com/apps/merge-notary/installations/new",
+    "GITHUB_APP_INSTALL_URL": "https://github.com/apps/mergenotary/installations/new",
     "ED25519_KEY_ID": "mergenotary-v1",
     "SECURITY_TXT_EXPIRES": "2027-11-30T00:00:00Z",
     "TSA_URL": "https://freetsa.org/tsr",
